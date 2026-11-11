@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 13px/1.45 system-ui, sans-serif; margin: 0; padding: 12px 16px; }
+  h1 { font-size: 16px; margin: 0 0 10px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .toolbar select, .toolbar input, .toolbar button {
+    font: inherit; padding: 4px 8px; border: 1px solid var(--border, #8a8886);
+    border-radius: 4px; background: var(--surface, #fff); color: inherit;
+  }
+  .toolbar button.active { border-color: #0067b8; color: #0067b8; font-weight: 600; }
+  .meta { color: #605e5c; margin-bottom: 8px; }
+  .err { color: #a4262c; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #edebe9; white-space: nowrap; }
+  th { cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--surface, #fff); }
+  td.title, th.title { white-space: normal; min-width: 260px; }
+  tbody tr:hover { background: #f3f2f1; cursor: pointer; }
+  .board { display: flex; gap: 10px; align-items: flex-start; overflow-x: auto; padding-bottom: 8px; }
+  .col { min-width: 220px; max-width: 280px; flex: 0 0 auto; border: 1px solid #edebe9; border-radius: 6px; padding: 8px; }
+  .col h2 { font-size: 13px; margin: 0 0 6px; display: flex; justify-content: space-between; gap: 8px; }
+  .card { border: 1px solid #edebe9; border-radius: 4px; padding: 6px 8px; margin-bottom: 6px; cursor: pointer; }
+  .card:hover { border-color: #0067b8; }
+  .card .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .card .s { color: #605e5c; font-size: 12px; display: flex; justify-content: space-between; gap: 6px; }
+  @media (prefers-color-scheme: dark) {
+    tbody tr:hover { background: #2b2b2b; }
+    th { background: var(--surface, #1f1f1f); }
+    .col, .card { border-color: #404040; }
+  }
+</style>
+</head>
+<body>
+<h1>MSRC Researcher Portal Extension — Dashboard</h1>
+<div class="toolbar">
+  <button id="view-table" class="active">Table</button>
+  <button id="view-board">Board</button>
+  <label>Month by
+    <select id="basis">
+      <option value="created" selected>Submitted</option>
+      <option value="activity">Activity</option>
+    </select>
+  </label>
+  <label>Month
+    <select id="month"></select>
+  </label>
+  <label id="group-wrap" style="display:none">Group by
+    <select id="group">
+      <option value="status" selected>Status</option>
+      <option value="impact">Security Impact</option>
+    </select>
+  </label>
+  <input id="search" type="search" placeholder="Search title / id / CVE" style="flex:1; min-width:140px">
+</div>
+<div class="meta" id="meta">Loading…</div>
+<div id="table-wrap" style="display:none"><table><thead></thead><tbody></tbody></table></div>
+<div id="board-wrap" class="board" style="display:none"></div>
+<script src="board.js"></script>
+</body>
+</html>
