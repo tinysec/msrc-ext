@@ -8,7 +8,7 @@
 // Part 2 (report list page): a "Waiting(N)" pivot chip styled after the
 // portal's own status pivots, showing the global count of cases whose latest
 // thread message is the researcher's own. Clicking it renders those cases
-// into the portal's own grid as native-looking rows. "External ID" and "CVE"
+// into the portal's own grid as native-looking rows. "Ext ID" and "CVE"
 // columns are appended at the end; every portal-owned column keeps its
 // native width and stays drag-resizable. "/" focuses the search box (the
 // portal has no such binding of its own).
@@ -287,7 +287,7 @@ async function applyWaitingView(on: boolean): Promise<void> {
   });
 }
 
-/* ---------------- "External ID" column ---------------- */
+/* ---------------- "Ext ID" column ---------------- */
 
 const EXT_CELL_ATTR = "data-msrc-helper-ext";
 // Shared by the appended header and its row cells so the two columns align;
@@ -296,7 +296,7 @@ const EXT_COLUMN_WIDTHS = { ext: "66px", cve: "130px" } as const;
 let extIdsKey = "";
 
 // The list hides the short MSRC case id (externalId, e.g. "197") that vendor
-// correspondence actually references. Append "External ID" and "CVE" columns
+// correspondence actually references. Append "Ext ID" and "CVE" columns
 // at the end of the grid — nothing else about the grid is modified. Data
 // rides the page-origin proxy; when the report API is down the grid stays
 // as-is.
@@ -318,7 +318,7 @@ async function syncExternalIds(): Promise<void> {
   extIdsKey = key; // only mark done once the columns actually filled
   const cves = cveCache;
 
-  // Header: append "External ID" and "CVE" after the last column. The
+  // Header: append "Ext ID" and "CVE" after the last column. The
   // portal's own columns — widths, drag-resize, visibility — stay untouched.
   // The cloned header carries the donor's inline px width (the portal sizes
   // its columns that way), so it must be replaced with this column's own
@@ -547,7 +547,7 @@ window.addEventListener("msrc-helper-debug", () => {
 
 // The portal ships wasteful fixed tracks: both date columns 200px for a
 // ~140px timestamp and Bounty 220px for a short amount — that wasted space is
-// what makes the appended External ID/CVE columns stretch the scrollbar.
+// what makes the appended Ext ID/CVE columns stretch the scrollbar.
 // Sizing is applied ONCE per header set and never re-applied to a column the
 // user has dragged (pointerdown forfeits it), so native drag-resize keeps
 // working — the old resize loop that fought the drag is gone for good.

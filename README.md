@@ -13,7 +13,7 @@ Chrome extension (MV3) for the [MSRC Researcher Portal](https://msrc.microsoft.c
 - **New-message list.** A single click on the icon lists the cases whose latest thread message came from MSRC — the opposite of the Waiting set — newest first. It is not the portal's notification feed.
 - **Open the portal.** Double-click the icon within 600ms. An existing tab whose path is exactly `/report/vulnerability` is focused. Otherwise a new tab opens at that URL, already signed in. An open case page is not treated as the list.
 - **Waiting(N) on the portal page.** A pivot chip counts cases whose latest thread message is your own. Clicking it renders those cases into the portal grid. Click again to restore the portal's own rows.
-- **List columns.** "External ID" and "CVE" are appended at the end of the grid. Nothing else is modified: portal-owned columns keep their native widths, visibility, and drag-resize.
+- **List columns.** "Ext ID" and "CVE" are appended at the end of the grid. Nothing else is modified: portal-owned columns keep their native widths, visibility, and drag-resize.
 - **`/` focuses search.** The portal has no such binding.
 
 ## Usage
