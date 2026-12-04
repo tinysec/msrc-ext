@@ -1,128 +1,44 @@
 // MSRC Helper — content script (isolated world, document_start).
 //
-// Part 1 (every portal page): session seeding. Copies the extension-cached
-// msal.* snapshot into this tab's sessionStorage before the SPA bundle runs,
-// so a newly opened tab boots logged-in instead of bouncing to the B2C
-// login. Also publishes this tab's (possibly refreshed) tokens back.
+// Authentication belongs to the portal. This script never copies, seeds, or
+// stores MSAL state. It follows the portal tab's own token through the
+// MAIN-world proxy (proxy.js), publishes only a small auth snapshot to the
+// service worker, and relays API reads through the page origin.
 //
-// Part 2 (report list page): a "Waiting(N)" pivot chip styled after the
+// On the report list page it adds a "Waiting(N)" pivot chip styled after the
 // portal's own status pivots, showing the global count of cases whose latest
 // thread message is the researcher's own. Clicking it renders those cases
 // into the portal's own grid as native-looking rows. "Ext ID" and "CVE"
-// columns are appended at the end; every portal-owned column keeps its
-// native width and stays drag-resizable. "/" focuses the search box (the
-// portal has no such binding of its own).
+// columns are appended at the end; every portal-owned column keeps its native
+// width and stays drag-resizable. "/" focuses the search box.
 //
-// API proxy: relays background API calls to the MAIN-world proxy script
-// (proxy.js), whose XHR carries the page origin — the portal APIs reject
-// extension-origin requests.
+// When the portal session is missing, the chip shows "Waiting(sign in)" and
+// the appended headers explain the auth state instead of silently vanishing.
+// Last-good rows stay visible for the same account.
 
-const MSAL_PREFIX = "msal";
+import { isRecord } from "../../lib/validate";
+
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
-const SNAPSHOT_KEY = "msalSnapshot";
 const PIVOT_CHIP_ID = "msrc-helper-waiting-pivot";
+const AUTH_HEARTBEAT_MS = 30_000;
+const AUTH_STATUS_TIMEOUT_MS = 1_500;
+const API_PROXY_TIMEOUT_MS = 40_000;
 
-type Snapshot = Record<string, string>;
+type ConsumerState = "pending" | "ready" | "auth_required" | "error";
 
-/* ---------------- Part 1: session seeding ---------------- */
-
-function readMsalEntries(): Snapshot {
-  const out: Snapshot = {};
-  for (let i = 0; i < sessionStorage.length; i++) {
-    const key = sessionStorage.key(i);
-    if (key && key.startsWith(MSAL_PREFIX)) {
-      const value = sessionStorage.getItem(key);
-      if (value !== null) out[key] = value;
-    }
-  }
-  return out;
+interface ProxyAuthSnapshot {
+  state: "ok" | "expired" | "missing" | "rejected";
+  account: string | null;
+  expiresAt: number;
+  capturedAt: number;
+  hasToken: boolean;
 }
 
-function seedIfEmpty(snap: Snapshot | undefined): void {
-  if (!snap || Object.keys(snap).length === 0) return;
-  if (Object.keys(readMsalEntries()).length > 0) return;
-  for (const [key, value] of Object.entries(snap)) {
-    try {
-      sessionStorage.setItem(key, value);
-    } catch {
-      // storage full or disabled — best effort
-    }
-  }
+interface PortalAuthSignal {
+  hasMsalKeys: boolean;
+  everHadMsal: boolean;
+  auth: ProxyAuthSnapshot | null;
 }
-
-// Observability for the seeding path, exposed through the debug channel
-// below. Kept tiny: it diagnosed every real-world failure so far.
-const seedDebug = { attempts: 0, storageRead: "n/a", msgResult: "n/a", seeded: 0 };
-
-async function bootstrapSeed(): Promise<void> {
-  if (Object.keys(readMsalEntries()).length > 0) return; // already logged in
-  for (let attempt = 0; attempt < 4; attempt++) {
-    seedDebug.attempts = attempt + 1;
-    let snap = await readCachedSnapshot();
-    if (!snap || Object.keys(snap).length === 0) {
-      snap = await requestSnapshot();
-    }
-    if (snap && Object.keys(snap).length > 0) {
-      seedIfEmpty(snap);
-      seedDebug.seeded = Object.keys(readMsalEntries()).length;
-      return;
-    }
-    // the source tab may not have published yet — wait and retry
-    const { promise: retryTick, resolve: tick } = Promise.withResolvers<void>();
-    window.setTimeout(tick, 300);
-    await retryTick;
-  }
-}
-
-// Fast path: read the snapshot straight from session storage. Throws in a
-// content script until the background has widened the access level.
-async function readCachedSnapshot(): Promise<Snapshot | undefined> {
-  try {
-    const stored = await chrome.storage.session.get(SNAPSHOT_KEY);
-    const snap = stored[SNAPSHOT_KEY] as Snapshot | undefined;
-    seedDebug.storageRead = snap && Object.keys(snap).length > 0 ? "hit" : "empty";
-    return snap;
-  } catch {
-    seedDebug.storageRead = "denied";
-    return undefined;
-  }
-}
-
-// Slow path: ask the background, which can fall back to live portal tabs.
-async function requestSnapshot(): Promise<Snapshot | undefined> {
-  try {
-    const snap = (await chrome.runtime.sendMessage({
-      type: "getSnapshot",
-    })) as Snapshot | undefined;
-    seedDebug.msgResult = snap && Object.keys(snap).length > 0 ? "hit" : "empty";
-    return snap;
-  } catch (e) {
-    seedDebug.msgResult = "error:" + String(e).slice(0, 60);
-    return undefined;
-  }
-}
-
-
-// Tracks whether this tab ever held msal keys during its lifetime. A tab
-// that never had them (login redirect, failed seeding) must NOT be able to
-// wipe the extension's persisted session — only a real logout (keys that
-// existed and then vanished) reports loggedOut.
-let hadMsalKeys = false;
-
-function pushSnapshot(): void {
-  try {
-    const entries = readMsalEntries();
-    const count = Object.keys(entries).length;
-    if (count > 0) hadMsalKeys = true;
-    void chrome.runtime
-      .sendMessage({ type: "pushSnapshot", entries, loggedOut: hadMsalKeys && count === 0 })
-      .catch(() => undefined);
-  } catch {
-    // extension context invalidated mid-reload
-  }
-}
-
-/* ---------------- Part 2: "Waiting" pivot chip + grid view ---------------- */
 
 interface WaitingCase {
   vuln: string;
@@ -131,41 +47,13 @@ interface WaitingCase {
   waitedSince: string;
 }
 
-const waitingState = {
-  cases: [] as WaitingCase[], // every case waiting on MSRC, globally
-  active: false, // is the Waiting grid view currently on
-  inflight: false,
-};
-
-const chipDebug = { syncs: 0, lastError: "n/a", lastFetchSize: -1, appended: false };
-
-// The label shows "…" while the very first computation is still running —
-// a confident "Waiting(0)" during that window reads as a wrong answer.
-function chipLabel(count: number | null): string {
-  return count === null ? "Waiting(…)" : `Waiting(${count})`;
+interface AwaitingResponse {
+  cases?: WaitingCase[];
+  state?: ConsumerState;
+  error?: string;
+  cachedAt?: number;
+  ageMs?: number;
 }
-
-// The portal renders its status pivots as buttons labeled "Name(count)".
-function findPivotButtons(): HTMLButtonElement[] {
-  const pivots = Array.from(document.querySelectorAll("button")).filter((b) =>
-    /^\S+\(\d+\)$/.test((b.innerText || "").trim())
-  );
-  return pivots.length >= 3 ? pivots : [];
-}
-
-function selectedPivotClass(pivots: HTMLButtonElement[]): string | null {
-  const selected = pivots.find(
-    (p) => p.getAttribute("aria-selected") === "true" || /selected/i.test(p.className)
-  );
-  return selected ? selected.className : null;
-}
-
-
-// Clicking the chip renders the waiting cases INTO the portal's own grid —
-// cloned native rows, real columns, real links — instead of a side panel.
-// The current page's real rows are hidden while the view is active.
-
-const WAITING_ROW_ATTR = "data-msrc-helper-row";
 
 interface ReportMeta {
   ext: string;
@@ -175,23 +63,269 @@ interface ReportMeta {
   impact: string;
 }
 
-let metaCacheKey = "";
+interface MetaResponse {
+  records?: Record<string, ReportMeta>;
+  cves?: Record<string, string>;
+  state?: ConsumerState;
+  error?: string;
+}
+
+interface MetaResult {
+  records: Record<string, ReportMeta>;
+  cves: Record<string, string>;
+  state: ConsumerState;
+  error?: string;
+}
+
+function normalizeConsumerState(value: unknown): ConsumerState | null {
+  if (value === "pending" || value === "ready" || value === "auth_required" || value === "error") {
+    return value;
+  }
+  return null;
+}
+
+function normalizeProxyAuth(raw: unknown): ProxyAuthSnapshot | null {
+  if (!isRecord(raw)) return null;
+  const state = raw.state;
+  if (state !== "ok" && state !== "expired" && state !== "missing" && state !== "rejected") {
+    return null;
+  }
+  const account =
+    typeof raw.account === "string" && raw.account.length > 0 && raw.account.length <= 512
+      ? raw.account
+      : null;
+  const expiresAt =
+    typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt) ? raw.expiresAt : 0;
+  const capturedAt =
+    typeof raw.capturedAt === "number" && Number.isFinite(raw.capturedAt) ? raw.capturedAt : 0;
+  const hasToken = typeof raw.hasToken === "boolean" ? raw.hasToken : state !== "missing";
+  return { state, account, expiresAt, capturedAt, hasToken };
+}
+
+/* ---------------- portal-owned auth signal ---------------- */
+
+// Key presence, never values. SessionStorage covers older MSAL caches;
+// localStorage covers the encrypted cache current portal builds use.
+let everHadMsal = false;
+
+function msalKeyCount(): number {
+  let count = 0;
+  try {
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      if (key && key.startsWith("msal")) count++;
+    }
+  } catch {
+    // storage unavailable on this page
+  }
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith("msal")) count++;
+    }
+  } catch {
+    // storage unavailable on this page
+  }
+  return count;
+}
+
+function queryProxyAuth(timeoutMs = AUTH_STATUS_TIMEOUT_MS): Promise<ProxyAuthSnapshot | null> {
+  const { promise, resolve } = Promise.withResolvers<ProxyAuthSnapshot | null>();
+  const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const replyEvent = `msrc-helper-authstatus-reply-${nonce}`;
+  let settled = false;
+  let timer = 0;
+  let listener: ((ev: Event) => void) | null = null;
+  const finish = (value: ProxyAuthSnapshot | null): void => {
+    if (settled) return;
+    settled = true;
+    window.clearTimeout(timer);
+    if (listener) window.removeEventListener(replyEvent, listener);
+    resolve(value);
+  };
+  const onReply = (ev: Event): void => {
+    const detail: unknown = (ev as CustomEvent).detail;
+    finish(normalizeProxyAuth(detail));
+  };
+  listener = onReply;
+  timer = window.setTimeout(() => finish(null), timeoutMs);
+  window.addEventListener(replyEvent, onReply, { once: true });
+  window.dispatchEvent(new CustomEvent("msrc-helper-authstatus", { detail: { nonce } }));
+  return promise;
+}
+
+async function readPortalAuthSignal(): Promise<PortalAuthSignal> {
+  const auth = await queryProxyAuth();
+  const count = msalKeyCount();
+  if (count > 0) everHadMsal = true;
+  return { hasMsalKeys: count > 0, everHadMsal, auth };
+}
+
+let lastAuthSignalAt = 0;
+
+function startAuthHeartbeat(): void {
+  const tick = (force = false): void => {
+    if (!extensionAlive()) return;
+    const now = Date.now();
+    if (!force && now - lastAuthSignalAt < 5_000) return;
+    lastAuthSignalAt = now;
+    void readPortalAuthSignal()
+      .then((signal) => chrome.runtime.sendMessage({ type: "authSignal", ...signal }))
+      .catch(() => undefined);
+  };
+  tick();
+  window.setInterval(() => tick(), AUTH_HEARTBEAT_MS);
+  window.addEventListener("pagehide", () => tick(true));
+  window.addEventListener("focus", () => tick());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") tick();
+  });
+}
+
+/* ---------------- "Waiting" pivot chip + grid view ---------------- */
+
+const waitingState = {
+  cases: [] as WaitingCase[], // every case waiting on MSRC, globally
+  active: false, // is the Waiting grid view currently on
+  inflight: false,
+  state: "pending" as ConsumerState,
+  error: "",
+  cachedAt: 0,
+};
+
+const chipDebug = {
+  syncs: 0,
+  lastError: "n/a",
+  lastState: "pending" as ConsumerState,
+  lastFetchSize: -1,
+  appended: false,
+};
+
+function chipLabel(state: ConsumerState, count: number): string {
+  if (state === "ready") return `Waiting(${count})`;
+  if (state === "auth_required") return "Waiting(sign in)";
+  if (state === "error") return "Waiting(!)";
+  return "Waiting(…)";
+}
+
+function chipTitle(state: ConsumerState, count: number, error: string): string {
+  if (state === "ready") {
+    return "Cases where your message is the latest one in the thread (all cases, not just this view)";
+  }
+  if (state === "auth_required") {
+    return count > 0
+      ? `Sign in to the MSRC portal to refresh. Last known: ${count} waiting case(s).`
+      : "Sign in to the MSRC portal to load waiting cases.";
+  }
+  if (state === "error") {
+    const suffix = count > 0 ? ` Last known: ${count} waiting case(s).` : "";
+    return `MSRC helper: ${error || "portal unavailable"}.${suffix}`;
+  }
+  return count > 0
+    ? `Checking the MSRC portal session… Last known: ${count} waiting case(s).`
+    : "Checking the MSRC portal session…";
+}
+
+// The portal renders its status pivots as buttons labeled "Name(count)".
+function findPivotButtons(): HTMLButtonElement[] {
+  const pivots = Array.from(document.querySelectorAll("button")).filter(
+    (button) =>
+      button.id !== PIVOT_CHIP_ID && /^\S+\(\d+\)$/.test((button.innerText || "").trim())
+  );
+  return pivots.length >= 3 ? pivots : [];
+}
+
+function selectedPivotClass(pivots: HTMLButtonElement[]): string | null {
+  const selected = pivots.find(
+    (pivot) => pivot.getAttribute("aria-selected") === "true" || /selected/i.test(pivot.className)
+  );
+  return selected ? selected.className : null;
+}
+
+const WAITING_ROW_ATTR = "data-msrc-helper-row";
+const EXT_CELL_ATTR = "data-msrc-helper-ext";
+// A chip left behind by a previous content-script instance has a dead click
+// listener (its isolated world is gone). Each instance claims the chip with a
+// fresh owner token and replaces any chip it did not create.
+const CHIP_OWNER = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+// Enrichment is cached per report id and reused: the grid re-renders often,
+// and the native-id set and the waiting-id set differ, so one global
+// "last requested set" would re-fetch on every alternation and block a
+// render that already has all the data it needs.
+const META_TTL_MS = 60_000;
+const META_RETRY_MS = 15_000;
+let metaFetchedAt = 0;
+let metaRetryAfter = 0;
+let metaRequestKey = "";
+let metaRequest: Promise<MetaResult> | null = null;
+let metaLastState: ConsumerState = "pending";
+let metaVersion = 0;
 let cveCache: Record<string, string> = {};
 let metaCache: Record<string, ReportMeta> = {};
 
-async function ensureMeta(ids: string[]): Promise<Record<string, ReportMeta>> {
-  if (!extensionAlive()) return {};
+function metaSnapshot(state: ConsumerState = metaLastState, error?: string): MetaResult {
+  return { records: metaCache, cves: cveCache, state, ...(error ? { error } : {}) };
+}
+
+async function ensureMeta(ids: string[]): Promise<MetaResult> {
+  if (!extensionAlive()) return metaSnapshot("error", "extension reloaded");
   const key = ids.slice().sort().join(",");
-  const resp = (await chrome.runtime.sendMessage({ type: "getReportMeta", ids })) as {
-    records?: Record<string, ReportMeta>;
-    cves?: Record<string, string>;
-    error?: string;
-  };
-  if (resp?.error || !resp?.records) return {};
-  metaCacheKey = key;
-  metaCache = resp.records;
-  cveCache = resp.cves || {};
-  return metaCache;
+  const now = Date.now();
+  const missing = ids.filter((id) => metaCache[id] === undefined);
+
+  if (metaRequest) {
+    // Only a request for the very same id set can answer this caller.
+    // Sharing an unrelated request would return records that do not cover
+    // these ids and make the caller wait for a fetch it cannot use.
+    if (metaRequestKey === key) return metaRequest;
+    return metaSnapshot();
+  }
+  if (now < metaRetryAfter) return metaSnapshot();
+  if (missing.length === 0 && now - metaFetchedAt < META_TTL_MS) return metaSnapshot();
+
+  // Fetch only what is absent from the cache unless the TTL says a refresh
+  // of the whole set is due. This keeps alternating native/waiting id sets
+  // from re-requesting reports that are already on screen.
+  const requestIds = missing.length > 0 && metaFetchedAt > 0 ? missing : ids;
+  const request = (async (): Promise<MetaResult> => {
+    try {
+      const resp = (await chrome.runtime.sendMessage({
+        type: "getReportMeta",
+        ids: requestIds,
+      })) as MetaResponse | undefined;
+      const state = normalizeConsumerState(resp?.state) ?? (resp?.error ? "error" : "ready");
+      metaLastState = state;
+      const records = resp?.records || {};
+      const cves = resp?.cves || {};
+      if (Object.keys(cves).length > 0) {
+        cveCache = { ...cveCache, ...cves };
+        metaVersion++;
+      }
+      if (Object.keys(records).length > 0) {
+        metaFetchedAt = Date.now();
+        metaRetryAfter = 0;
+        // Merge: a response covers only the ids in this request, and a
+        // failed later response must not blank values already on the grid.
+        metaCache = { ...metaCache, ...records };
+        metaVersion++;
+      } else {
+        metaRetryAfter = Date.now() + META_RETRY_MS;
+      }
+      return { records: metaCache, cves: cveCache, state, error: resp?.error };
+    } catch (e) {
+      // Transport failure (worker starting, severed port): keep the last
+      // good cache and retry after a short backoff.
+      metaRetryAfter = Date.now() + META_RETRY_MS;
+      metaLastState = "error";
+      return metaSnapshot("error", String(e));
+    } finally {
+      metaRequest = null;
+    }
+  })();
+  metaRequestKey = key;
+  metaRequest = request;
+  return request;
 }
 
 function humanizeEnum(value: string): string {
@@ -206,192 +340,370 @@ function humanizeEnum(value: string): string {
 function cellIndexByHeader(): Map<string, number> {
   const map = new Map<string, number>();
   const headers = Array.from(document.querySelectorAll('[role="columnheader"], th'));
-  headers.forEach((h, i) => {
-    const name = (h.textContent || "").trim().toLowerCase();
-    if (name && !map.has(name)) map.set(name, i);
+  headers.forEach((header, index) => {
+    const name = (header.textContent || "").trim().toLowerCase();
+    if (name && !map.has(name)) map.set(name, index);
   });
   return map;
 }
 
 function fillWaitingRow(
   row: HTMLElement,
-  c: WaitingCase,
+  entry: WaitingCase,
   meta: ReportMeta | undefined,
   cve: string,
-  indexes: Map<string, number>
+  indexes: Map<string, number>,
+  state: ConsumerState
 ): void {
   const cells = Array.from(
     row.querySelectorAll('[role="gridcell"], td, [class*="-cell"]')
   ) as HTMLElement[];
   const set = (headerName: string, text: string) => {
-    const idx = indexes.get(headerName);
-    if (idx !== undefined && cells[idx]) cells[idx].textContent = text;
+    const index = indexes.get(headerName);
+    if (index !== undefined && cells[index]) cells[index].textContent = text;
   };
-  // Title cell carries the case link.
   const link = row.querySelector<HTMLAnchorElement>('a[href*="/VULN-"]');
   if (link) {
-    link.setAttribute("href", `/report/vulnerability/${c.vuln}`);
-    link.textContent = meta?.title || c.title || c.vuln;
+    link.setAttribute("href", `/report/vulnerability/${entry.vuln}`);
+    link.textContent = meta?.title || entry.title || entry.vuln;
   }
-  set("report id", c.vuln);
-  set("status", humanizeEnum(meta?.status || c.status));
+  set("report id", entry.vuln);
+  set("status", humanizeEnum(meta?.status || entry.status));
   set("case number", meta?.ticket || "—");
   set("security impact", humanizeEnum(meta?.impact || ""));
   set("bounty", "—");
-  set("last modified", c.waitedSince ? new Date(c.waitedSince).toLocaleDateString() : "—");
+  set("last modified", entry.waitedSince ? new Date(entry.waitedSince).toLocaleDateString() : "—");
   set("message info", "");
   set("status reason", "");
-  const extCell = row.querySelector(`[${EXT_CELL_ATTR}="ext-cell"]`);
-  if (extCell) extCell.textContent = meta?.ext || "—";
-  const cveCell = row.querySelector(`[${EXT_CELL_ATTR}="cve-cell"]`);
-  if (cveCell) cveCell.textContent = cve || "—";
+  const extCell = row.querySelector(`[${EXT_CELL_ATTR}="ext-cell"]`) as HTMLElement | null;
+  if (extCell) {
+    extCell.textContent = meta?.ext || "—";
+    extCell.title = meta?.ext ? `Ext ID: ${meta.ext}` : stateTitle(state, "Ext ID");
+    extCell.dataset.msrcHelperState = state;
+  }
+  const cveCell = row.querySelector(`[${EXT_CELL_ATTR}="cve-cell"]`) as HTMLElement | null;
+  if (cveCell) {
+    cveCell.textContent = cve || "—";
+    cveCell.title = cve ? `CVE: ${cve}` : stateTitle(state, "CVE");
+    cveCell.dataset.msrcHelperState = state;
+  }
+}
+
+const WAITING_LAYER_ATTR = "data-msrc-helper-layer";
+const WAITING_GRID_SELECTOR = '[role="grid"]';
+const WAITING_LAYER_SELECTOR = `[${WAITING_LAYER_ATTR}]`;
+let waitingRenderedKey = "";
+let waitingRenderedRowHeight = 55;
+let waitingViewGeneration = 0;
+
+function nativeRows(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(".ms-DetailsRow")).filter(
+    (row) => !row.hasAttribute(WAITING_ROW_ATTR)
+  );
+}
+
+function sortWaitingCases(cases: WaitingCase[]): WaitingCase[] {
+  return [...cases].sort(
+    (a, b) => Date.parse(a.waitedSince) - Date.parse(b.waitedSince)
+  );
+}
+
+function waitingCaseKey(cases: WaitingCase[]): string {
+  return sortWaitingCases(cases)
+    .map((entry) => entry.vuln)
+    .join(",");
+}
+
+function restoreNativeRows(): void {
+  for (const row of nativeRows()) row.style.display = "";
+}
+
+function teardownWaitingView(): void {
+  for (const layer of Array.from(document.querySelectorAll(`[${WAITING_LAYER_ATTR}]`))) {
+    layer.remove();
+  }
+  // A layer left by a build that predates the layer marker still carries the
+  // row marker; remove that too instead of leaving orphan clones behind.
+  for (const row of Array.from(document.querySelectorAll(`[${WAITING_ROW_ATTR}]`))) {
+    row.remove();
+  }
+  const grid = document.querySelector<HTMLElement>(WAITING_GRID_SELECTOR);
+  if (grid?.dataset.msrcHelperGridHeight !== undefined) {
+    grid.style.height = grid.dataset.msrcHelperGridHeight;
+    delete grid.dataset.msrcHelperGridHeight;
+  }
+  restoreNativeRows();
+  waitingRenderedKey = "";
+}
+
+// Appends the two helper cells to any row that does not have them yet. Rows
+// are cloned from the portal's own rows, which may predate the first
+// enrichment response, so a clone can arrive without the appended columns.
+function ensureRowColumnCells(
+  row: HTMLElement,
+  records: Record<string, ReportMeta>,
+  cves: Record<string, string>,
+  state: ConsumerState
+): void {
+  const link = row.querySelector<HTMLAnchorElement>('a[href*="/VULN-"]');
+  if (!link) return;
+  const id = (link.getAttribute("href") || "").split("/").pop() || "";
+  const cells = Array.from(row.querySelectorAll('[role="gridcell"], td, [class*="-cell"]'));
+  const values: Array<[string, string, string, string]> = [
+    ["ext-cell", "Ext ID", records[id]?.ext || "", EXT_COLUMN_WIDTHS.ext],
+    ["cve-cell", "CVE", cves[id] || "", EXT_COLUMN_WIDTHS.cve],
+  ];
+  for (const [marker, label, value, px] of values) {
+    let cell = row.querySelector(`[${EXT_CELL_ATTR}="${marker}"]`) as HTMLElement | null;
+    if (!cell) {
+      cell = document.createElement("div");
+      const donor = cells[cells.length - 1] as HTMLElement | undefined;
+      if (donor) cell.className = donor.className;
+      cell.setAttribute(EXT_CELL_ATTR, marker);
+      cell.style.cssText = `width:${px};min-width:${px};display:flex;align-items:center;`;
+      row.appendChild(cell);
+    }
+    const text = value || "—";
+    if (cell.textContent !== text) cell.textContent = text;
+    cell.title = value ? `${label}: ${value}` : stateTitle(state, label);
+    cell.dataset.msrcHelperState = state;
+  }
+}
+
+function fillWaitingLayer(layer: HTMLElement, cases: WaitingCase[], meta: MetaResult): void {
+  const indexes = cellIndexByHeader();
+  const rows = Array.from(layer.children).filter(
+    (child): child is HTMLElement => child instanceof HTMLElement
+  );
+  sortWaitingCases(cases).forEach((entry, index) => {
+    const row = rows[index];
+    if (!row) return;
+    ensureRowColumnCells(row, meta.records, meta.cves, meta.state);
+    fillWaitingRow(
+      row,
+      entry,
+      meta.records[entry.vuln],
+      meta.cves[entry.vuln] || "",
+      indexes,
+      meta.state
+    );
+  });
+}
+
+// Fluent's grid has no [role="rowgroup"] here, so the old code appended
+// position:absolute rows to the grid itself. Their containing block is the
+// positioned DetailsList, which made top:0 land under the header. Keep the
+// overlay inside the grid but start it after the real header.
+function layoutWaitingLayer(layer: HTMLElement, grid: HTMLElement, count: number): void {
+  const header = grid.querySelector(".ms-DetailsList-headerWrapper");
+  const headerHeight = header instanceof HTMLElement ? header.offsetHeight : 0;
+  if (grid.dataset.msrcHelperGridHeight === undefined) {
+    grid.dataset.msrcHelperGridHeight = grid.style.height || "";
+  }
+  grid.style.height = `${headerHeight + count * waitingRenderedRowHeight}px`;
+  // The layer is the containing block for its absolutely positioned rows.
+  // Without this the rows anchor to the page's initial containing block and
+  // land over the pivot bar.
+  layer.style.position = "absolute";
+  layer.style.zIndex = "10";
+  layer.style.top = `${grid.offsetTop + headerHeight}px`;
+  layer.style.left = `${grid.offsetLeft}px`;
+  layer.style.width = `${grid.offsetWidth}px`;
+  layer.style.height = `${count * waitingRenderedRowHeight}px`;
 }
 
 async function applyWaitingView(on: boolean): Promise<void> {
-  const grid = document.querySelector('[role="grid"]');
-  const rowsParent = (grid?.querySelector('[role="rowgroup"], tbody') || grid) as HTMLElement | null;
-  if (!rowsParent) return;
+  // Every call supersedes the previous one. Without this token, overlapping
+  // calls all append their own row set after awaiting metadata (the duplicate
+  // rows) and the last call to start can remove a set another just painted.
+  const generation = ++waitingViewGeneration;
+  const grid = document.querySelector<HTMLElement>(WAITING_GRID_SELECTOR);
+  if (!grid) return;
+  const cases = waitingState.cases;
+  const caseKey = waitingCaseKey(cases);
+  const layer = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
 
-  // Remove any previously injected rows and restore hidden ones first, so
-  // the operation below always starts from the portal's own DOM.
-  for (const injected of document.querySelectorAll(`[${WAITING_ROW_ATTR}]`)) {
-    injected.remove();
+  if (!on || cases.length === 0) {
+    teardownWaitingView();
+    return;
   }
-  const realRows = Array.from(document.querySelectorAll(".ms-DetailsRow")).filter(
-    (r) => !r.hasAttribute(WAITING_ROW_ATTR)
-  ) as HTMLElement[];
-  for (const row of realRows) row.style.display = "";
-  if (rowsParent.dataset.msrcHelperHeight !== undefined) {
-    rowsParent.style.height = rowsParent.dataset.msrcHelperHeight;
-    delete rowsParent.dataset.msrcHelperHeight;
-  }
-  if (!on || waitingState.cases.length === 0) return;
 
+  // Fast path: the overlay for exactly this case set is still mounted. The
+  // MutationObserver schedules this function after our own DOM writes, so a
+  // rebuild here would remove the rows it just rendered.
+  if (layer && waitingRenderedKey === caseKey && layer.childElementCount === cases.length) {
+    layoutWaitingLayer(layer, grid, cases.length);
+    for (const row of nativeRows()) row.style.display = "none";
+    fillWaitingLayer(layer, cases, metaSnapshot());
+    const versionBefore = metaVersion;
+    const ids = cases.map((entry) => entry.vuln);
+    void ensureMeta(ids)
+      .then((fresh) => {
+        if (generation !== waitingViewGeneration || !waitingState.active) return;
+        if (metaVersion === versionBefore) return;
+        const current = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
+        if (current) fillWaitingLayer(current, waitingState.cases, fresh);
+      })
+      .catch(() => undefined);
+    return;
+  }
+
+  // Rebuild: the portal dropped the overlay or the case set changed.
+  teardownWaitingView();
+  const realRows = nativeRows();
   const template = realRows[0]?.cloneNode(true) as HTMLElement | undefined;
   if (!template) return; // no native row to mirror — leave the grid alone
-  // Fluent's DetailsList positions rows absolutely at i*rowHeight inside a
-  // canvas-sized rowgroup; mirror that layout or the rows land in normal
-  // flow BELOW the reserved canvas (the blank gap).
-  const rowHeight = realRows[0].offsetHeight || 42;
-  const meta = await ensureMeta(waitingState.cases.map((c) => c.vuln));
-  const cves = cveCache;
-  const indexes = cellIndexByHeader();
-  const sorted = [...waitingState.cases].sort(
-    (a, b) => Date.parse(a.waitedSince) - Date.parse(b.waitedSince)
-  );
-  for (const row of realRows) row.style.display = "none";
-  rowsParent.dataset.msrcHelperHeight = rowsParent.style.height || "";
-  rowsParent.style.height = `${sorted.length * rowHeight}px`;
-  sorted.forEach((c, i) => {
+  waitingRenderedRowHeight = realRows[0].offsetHeight || 55;
+  const sorted = sortWaitingCases(cases);
+  const meta = metaSnapshot();
+  const built = document.createElement("div");
+  built.setAttribute(WAITING_LAYER_ATTR, "1");
+  sorted.forEach((entry, index) => {
     const row = template.cloneNode(true) as HTMLElement;
-    row.setAttribute(WAITING_ROW_ATTR, c.vuln);
+    row.removeAttribute("id");
+    row.setAttribute(WAITING_ROW_ATTR, entry.vuln);
     row.style.position = "absolute";
-    row.style.top = `${i * rowHeight}px`;
+    row.style.top = `${index * waitingRenderedRowHeight}px`;
     row.style.left = "0";
     row.style.width = "100%";
     row.style.transform = "none";
     row.style.display = "";
-    fillWaitingRow(row, c, meta[c.vuln], cves[c.vuln] || "", indexes);
-    rowsParent.appendChild(row);
+    ensureRowColumnCells(row, meta.records, meta.cves, meta.state);
+    fillWaitingRow(
+      row,
+      entry,
+      meta.records[entry.vuln],
+      meta.cves[entry.vuln] || "",
+      cellIndexByHeader(),
+      meta.state
+    );
+    built.appendChild(row);
   });
+  layoutWaitingLayer(built, grid, sorted.length);
+  grid.appendChild(built);
+  for (const row of realRows) row.style.display = "none";
+  waitingRenderedKey = caseKey;
+
+  // Paint first, enrich second. Awaiting the API before the rows existed is
+  // what made a click on the chip show a selected chip with no rows for
+  // several seconds (or until the next reconciliation wiped the grid).
+  const versionBefore = metaVersion;
+  const ids = cases.map((entry) => entry.vuln);
+  void ensureMeta(ids)
+    .then((fresh) => {
+      if (generation !== waitingViewGeneration || !waitingState.active) return;
+      if (metaVersion === versionBefore) return;
+      if (waitingCaseKey(waitingState.cases) !== waitingRenderedKey) return;
+      const current = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
+      if (current) fillWaitingLayer(current, waitingState.cases, fresh);
+    })
+    .catch(() => undefined);
 }
 
-/* ---------------- "Ext ID" column ---------------- */
+/* ---------------- "Ext ID" and "CVE" columns ---------------- */
 
-const EXT_CELL_ATTR = "data-msrc-helper-ext";
 // Shared by the appended header and its row cells so the two columns align;
 // portal-owned columns are never sized.
 const EXT_COLUMN_WIDTHS = { ext: "66px", cve: "130px" } as const;
-let extIdsKey = "";
+
+function stateTitle(state: ConsumerState, label: string): string {
+  if (state === "auth_required") {
+    return `Sign in to the MSRC portal to load ${label}.`;
+  }
+  if (state === "error") {
+    return `MSRC API unavailable; showing last known ${label}.`;
+  }
+  if (state === "pending") {
+    return `Loading ${label}…`;
+  }
+  return label === "Ext ID"
+    ? "Short MSRC case id"
+    : "CVE ids extracted from thread messages";
+}
 
 // The list hides the short MSRC case id (externalId, e.g. "197") that vendor
-// correspondence actually references. Append "Ext ID" and "CVE" columns
-// at the end of the grid — nothing else about the grid is modified. Data
-// rides the page-origin proxy; when the report API is down the grid stays
-// as-is.
+// correspondence actually references. Append "Ext ID" and "CVE" columns at
+// the end of the grid — nothing else about the grid is modified. Data rides
+// the page-origin proxy; when the API is unavailable the columns stay in
+// place with their auth/error state in the header tooltip.
+function renderExternalColumns(meta: MetaResult): void {
+  // Header: append "Ext ID" and "CVE" after the last column. The portal's own
+  // columns — widths, drag-resize, visibility — stay untouched. Clone only a
+  // portal header: the donor's inline px width is replaced with this
+  // column's own width, or header and appended cells below misalign. A
+  // previously appended helper header must never become the next donor.
+  const headers = Array.from(
+    document.querySelectorAll<HTMLElement>('[role="columnheader"], th')
+  );
+  const nativeHeaders = headers.filter((header) => !header.hasAttribute(EXT_CELL_ATTR));
+  const headerRow = nativeHeaders[0]?.parentElement;
+  const donorHeader = nativeHeaders[nativeHeaders.length - 1];
+  if (headerRow && donorHeader) {
+    for (const [marker, label, px] of [
+      ["ext-header", "Ext ID", EXT_COLUMN_WIDTHS.ext],
+      ["cve-header", "CVE", EXT_COLUMN_WIDTHS.cve],
+    ] as const) {
+      let th = headerRow.querySelector(`[${EXT_CELL_ATTR}="${marker}"]`) as HTMLElement | null;
+      if (!th) {
+        th = donorHeader.cloneNode(true) as HTMLElement;
+        th.setAttribute(EXT_CELL_ATTR, marker);
+        th.style.display = "";
+        th.style.width = px;
+        th.style.minWidth = px;
+        headerRow.appendChild(th);
+      }
+      if (th.textContent !== label) th.textContent = label;
+      th.title = stateTitle(meta.state, label);
+      th.dataset.msrcHelperState = meta.state;
+    }
+  }
+
+  // Rows: append the external id and any CVEs parsed out of the thread
+  // messages after the last cell, at the same fixed width as their headers.
+  for (const row of document.querySelectorAll<HTMLElement>(".ms-DetailsRow, [role='row']")) {
+    if (row.hasAttribute(WAITING_ROW_ATTR)) continue; // injected rows are pre-filled
+    ensureRowColumnCells(row, meta.records, meta.cves, meta.state);
+  }
+}
+
 async function syncExternalIds(): Promise<void> {
   if (!extensionAlive()) return;
   const ids = Array.from(
     new Set(
       Array.from(
-        document.querySelectorAll<HTMLAnchorElement>('a[href^="/report/vulnerability/VULN-"]')
-      ).map((a) => (a.getAttribute("href") || "").split("/").pop() || "")
+        document.querySelectorAll<HTMLAnchorElement>('a[href*="/report/vulnerability/VULN-"]')
+      ).map((anchor) => (anchor.getAttribute("href") || "").split("/").pop() || "")
     )
   ).filter(Boolean);
   if (ids.length === 0) return;
-  const key = ids.join(",");
-  if (key === extIdsKey) return;
 
-  const records = await ensureMeta(ids);
-  if (Object.keys(records).length === 0) return; // no data — retry on the next render
-  extIdsKey = key; // only mark done once the columns actually filled
-  const cves = cveCache;
-
-  // Header: append "Ext ID" and "CVE" after the last column. The
-  // portal's own columns — widths, drag-resize, visibility — stay untouched.
-  // The cloned header carries the donor's inline px width (the portal sizes
-  // its columns that way), so it must be replaced with this column's own
-  // width or the header and the appended cells below misalign.
-  const headers = Array.from(document.querySelectorAll('[role="columnheader"], th'));
-  const headerRow = headers[0]?.parentElement;
-  if (headerRow) {
-    const donorHeader = headers[headers.length - 1] as HTMLElement | undefined;
-    for (const [marker, label, px] of [
-      ["ext-header", "Ext ID", EXT_COLUMN_WIDTHS.ext],
-      ["cve-header", "CVE", EXT_COLUMN_WIDTHS.cve],
-    ] as const) {
-      if (headerRow.querySelector(`[${EXT_CELL_ATTR}="${marker}"]`)) continue;
-      const th = donorHeader?.cloneNode(true) as HTMLElement;
-      th.setAttribute(EXT_CELL_ATTR, marker);
-      th.style.display = "";
-      th.style.width = px;
-      th.style.minWidth = px;
-      th.textContent = label;
-      headerRow.appendChild(th);
-    }
-  }
-  // Rows: append the external id and any CVEs parsed out of the thread
-  // messages after the last cell, at the same fixed width as their headers.
-  for (const row of document.querySelectorAll(".ms-DetailsRow, [role='row']")) {
-    if (row.hasAttribute(WAITING_ROW_ATTR)) continue; // injected rows are pre-filled
-    const link = row.querySelector<HTMLAnchorElement>('a[href*="/VULN-"]');
-    if (!link) continue;
-    const id = (link.getAttribute("href") || "").split("/").pop() || "";
-    const cells = Array.from(row.querySelectorAll('[role="gridcell"], td, [class*="-cell"]'));
-    const values: Array<[string, string, string]> = [
-      ["ext-cell", records[id]?.ext || "—", EXT_COLUMN_WIDTHS.ext],
-      ["cve-cell", cves[id] || "—", EXT_COLUMN_WIDTHS.cve],
-    ];
-    for (const [marker, text, px] of values) {
-      let cell = row.querySelector(`[${EXT_CELL_ATTR}="${marker}"]`) as HTMLElement | null;
-      if (!cell) {
-        cell = document.createElement("div");
-        const donor = cells[cells.length - 1] as HTMLElement | undefined;
-        if (donor) cell.className = donor.className;
-        cell.setAttribute(EXT_CELL_ATTR, marker);
-        cell.style.cssText = `width:${px};min-width:${px};display:flex;align-items:center;`;
-        row.appendChild(cell);
-      }
-      cell.textContent = text;
-    }
-  }
+  // Put the columns on the grid from whatever is already cached, before any
+  // network work. They are part of the page's chrome and must not depend on
+  // an API round trip; values fill in when enrichment answers.
+  renderExternalColumns(metaSnapshot());
+  const meta = await ensureMeta(ids);
+  if (!extensionAlive()) return;
+  renderExternalColumns(meta);
+  if (waitingState.active) void applyWaitingView(true);
 }
 
-
 // Clone a native pivot button so the chip matches the portal's styling for
-// free, then swap in our label and behavior.
+// free, then swap in our label, state, and behavior.
 function buildPivotChip(
   template: HTMLButtonElement,
-  count: number | null,
-  selectedClass: string | null
+  state: ConsumerState,
+  count: number,
+  selectedClass: string | null,
+  error: string
 ): HTMLButtonElement {
   const chip = template.cloneNode(true) as HTMLButtonElement;
   chip.removeAttribute("id");
   chip.id = PIVOT_CHIP_ID;
   chip.setAttribute("aria-selected", "false");
-  chip.textContent = chipLabel(count);
-  chip.title =
-    "Cases where your message is the latest one in the thread (all cases, not just this view)";
+  chip.textContent = chipLabel(state, count);
+  chip.title = chipTitle(state, count, error);
+  chip.dataset.msrcHelperChipState = state;
+  chip.dataset.msrcHelperOwner = CHIP_OWNER;
   chip.addEventListener("click", () => {
     waitingState.active = !waitingState.active;
     chip.setAttribute("aria-selected", String(waitingState.active));
@@ -403,21 +715,36 @@ function buildPivotChip(
   return chip;
 }
 
-// Create the chip if missing, or update its count in place. Re-resolves the
-// anchor on every call: the SPA re-renders the pivot bar freely, and a
+// Create the chip if missing, or update its count/state in place. Re-resolve
+// the anchor on every call: the SPA re-renders the pivot bar freely, and a
 // template captured before a re-render is detached from the document.
-function ensureChip(count: number | null, fallbackPivots: HTMLButtonElement[]): HTMLButtonElement | null {
+function ensureChip(
+  count: number,
+  fallbackPivots: HTMLButtonElement[],
+  state: ConsumerState,
+  error: string
+): HTMLButtonElement | null {
   const pivots = findPivotButtons();
   const anchorList = pivots.length > 0 ? pivots : fallbackPivots;
-  const template = anchorList[anchorList.length - 1];
+  const anchor = anchorList[anchorList.length - 1];
+  // Clone an unselected pivot: the last pivot can itself be the selected one,
+  // and its selected class must not become the chip's resting style.
+  const template =
+    anchorList.find((pivot) => pivot.getAttribute("aria-selected") !== "true") || anchor;
 
   const existing = document.getElementById(PIVOT_CHIP_ID) as HTMLButtonElement | null;
-  if (existing) {
-    existing.textContent = chipLabel(count);
+  if (existing?.dataset.msrcHelperOwner === CHIP_OWNER) {
+    const label = chipLabel(state, count);
+    if (existing.textContent !== label) existing.textContent = label;
+    existing.title = chipTitle(state, count, error);
+    existing.dataset.msrcHelperChipState = state;
     chipDebug.appended = true;
     return existing;
   }
-  template.parentElement?.appendChild(buildPivotChip(template, count, selectedPivotClass(anchorList)));
+  if (existing) existing.remove(); // dead listener from a previous instance
+  anchor.parentElement?.appendChild(
+    buildPivotChip(template, state, count, selectedPivotClass(anchorList), error)
+  );
   chipDebug.appended = !!document.getElementById(PIVOT_CHIP_ID);
   if (!chipDebug.appended) {
     // anchor was detached mid-render — retry shortly with fresh resolution
@@ -429,19 +756,25 @@ function ensureChip(count: number | null, fallbackPivots: HTMLButtonElement[]): 
 // After an extension reload (↻), content scripts in already-open tabs keep
 // running with a severed message port — "Extension context invalidated".
 // chrome.runtime.id turns undefined in that state; detect it once and shut
-// the machinery down silently instead of spamming console errors until the
-// tab is refreshed.
+// the machinery down silently instead of spamming console errors.
 let extensionDead = false;
 
 function extensionAlive(): boolean {
   if (extensionDead) return false;
-  if (chrome.runtime && chrome.runtime.id) return true;
+  try {
+    if (chrome.runtime?.id) return true;
+  } catch {
+    // "Extension context invalidated" after the extension is reloaded
+  }
   extensionDead = true;
   return false;
 }
 
+let listRefresh: (() => void) | null = null;
+
 // Renders the chip instantly from the background cache, then refreshes the
-// count in place when the cached data is stale — no pop-in delay, no flicker.
+// count in place when the cached data is stale. Auth-required and error
+// states are rendered explicitly, never as an endless pending ellipsis.
 async function syncPivotChip(): Promise<void> {
   if (waitingState.inflight || !extensionAlive()) return;
   const pivots = findPivotButtons();
@@ -451,32 +784,42 @@ async function syncPivotChip(): Promise<void> {
   try {
     // Phase 1: cached render. No cache yet (fresh service worker, first run
     // after install) → show the pending label instead of a wrong zero.
-    const cached = (await chrome.runtime.sendMessage({ type: "getAwaitingCached" })) as {
-      cases?: WaitingCase[];
-      ageMs?: number;
-    } | undefined;
-    if (cached?.cases && cached.cases.length > 0) {
+    const cached = (await chrome.runtime.sendMessage({
+      type: "getAwaitingCached",
+    })) as AwaitingResponse | undefined;
+    const cachedState = normalizeConsumerState(cached?.state) ?? "pending";
+    waitingState.state = cachedState;
+    waitingState.cachedAt = cached?.cachedAt || 0;
+    if (Array.isArray(cached?.cases)) {
       waitingState.cases = cached.cases;
       chipDebug.lastFetchSize = cached.cases.length;
-      ensureChip(cached.cases.length, pivots);
-      if ((cached.ageMs ?? Number.POSITIVE_INFINITY) < 60_000) {
-        return; // fresh enough — skip the network round trip
-      }
-    } else {
-      ensureChip(null, pivots);
+    }
+    const cachedChip = ensureChip(waitingState.cases.length, pivots, cachedState, "");
+    if (waitingState.active && cachedChip) {
+      cachedChip.setAttribute("aria-selected", "true");
+      // The SPA may have re-rendered the grid; rebuild the filtered view even
+      // when the cached count itself is fresh.
+      void applyWaitingView(true);
+    }
+    if (cachedState === "ready" && (cached?.ageMs ?? Number.POSITIVE_INFINITY) < 60_000) {
+      return; // fresh enough — skip the network round trip
     }
 
     // Phase 2: freshness-checked full refresh.
-    const resp = (await chrome.runtime.sendMessage({ type: "getAwaiting" })) as {
-      cases?: WaitingCase[];
-      error?: string;
-    };
-    if (resp?.error || !resp?.cases) {
-      throw new Error(resp?.error || "no awaiting data");
+    const resp = (await chrome.runtime.sendMessage({
+      type: "getAwaiting",
+    })) as AwaitingResponse | undefined;
+    const state =
+      normalizeConsumerState(resp?.state) ?? (resp?.error ? "error" : "pending");
+    waitingState.state = state;
+    waitingState.error = resp?.error || "";
+    waitingState.cachedAt = resp?.cachedAt || 0;
+    if (Array.isArray(resp?.cases)) {
+      waitingState.cases = resp.cases;
+      chipDebug.lastFetchSize = resp.cases.length;
     }
-    waitingState.cases = resp.cases;
-    chipDebug.lastFetchSize = resp.cases.length;
-    const chip = ensureChip(resp.cases.length, pivots);
+    const chip = ensureChip(waitingState.cases.length, pivots, state, waitingState.error);
+    chipDebug.lastState = state;
     if (waitingState.active && chip) {
       chip.setAttribute("aria-selected", "true");
       void applyWaitingView(true); // re-render injected rows with fresh data
@@ -484,6 +827,9 @@ async function syncPivotChip(): Promise<void> {
   } catch (e) {
     chipDebug.lastError = String(e);
     if (!extensionAlive()) return; // orphaned by an extension reload — stay quiet
+    waitingState.state = "error";
+    waitingState.error = String(e);
+    ensureChip(waitingState.cases.length, pivots, "error", waitingState.error);
     console.warn("MSRC helper: awaiting filter unavailable", e);
   } finally {
     waitingState.inflight = false;
@@ -493,33 +839,46 @@ async function syncPivotChip(): Promise<void> {
 /* ---------------- API proxy relay ---------------- */
 
 // The background asks for a URL; the MAIN-world proxy performs the XHR with
-// the page origin and reads the Bearer token from sessionStorage itself —
-// the token never rides the DOM event bus. DOM CustomEvents cross the world
-// boundary; the nonce matches request to reply.
+// the page origin and a current token from the portal's own authenticated
+// traffic. The token never rides the DOM event bus. DOM CustomEvents cross
+// the world boundary; the nonce matches request to reply.
 function handleApiGet(
   url: unknown,
   body: unknown,
-  sendResponse: (r: unknown) => void
+  sendResponse: (response: unknown) => void
 ): boolean {
   if (typeof url !== "string" || !url.startsWith("https://api.msrc.microsoft.com/")) {
     sendResponse({ error: "url not allowed" });
     return false;
   }
-  const payload =
-    typeof body === "string" ? { body } : {};
+  const payload = typeof body === "string" ? { body } : {};
   const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const replyEvent = `msrc-helper-apiget-reply-${nonce}`;
   const { promise, resolve } = Promise.withResolvers<void>();
-  const timer = window.setTimeout(() => {
-    window.removeEventListener(replyEvent, onReply);
-    sendResponse({ error: "proxy timeout" });
-    resolve();
-  }, 20000);
-  const onReply = (ev: Event) => {
+  let settled = false;
+  let timer = 0;
+  const reply = (payload: unknown): void => {
+    try {
+      sendResponse(payload);
+    } catch {
+      // the page navigated away and closed the message channel
+    }
+  };
+  const onReply = (ev: Event): void => {
+    if (settled) return;
+    settled = true;
     window.clearTimeout(timer);
-    sendResponse((ev as CustomEvent).detail);
+    window.removeEventListener(replyEvent, onReply);
+    reply((ev as CustomEvent).detail);
     resolve();
   };
+  timer = window.setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    window.removeEventListener(replyEvent, onReply);
+    reply({ error: "proxy timeout" });
+    resolve();
+  }, API_PROXY_TIMEOUT_MS);
   window.addEventListener(replyEvent, onReply, { once: true });
   window.dispatchEvent(
     new CustomEvent("msrc-helper-apiget", { detail: { url, nonce, ...payload } })
@@ -535,18 +894,21 @@ function handleApiGet(
 //   dispatchEvent(new CustomEvent("msrc-helper-debug"))
 // then listen for "msrc-helper-debug-reply".
 window.addEventListener("msrc-helper-debug", () => {
+  const chip = document.getElementById(PIVOT_CHIP_ID) as HTMLButtonElement | null;
   window.dispatchEvent(
     new CustomEvent("msrc-helper-debug-reply", {
       detail: {
-        seed: { ...seedDebug, msalKeys: Object.keys(readMsalEntries()).length },
+        auth: { state: waitingState.state, cachedAt: waitingState.cachedAt },
         chip: {
           ...chipDebug,
-          chipText: document.getElementById(PIVOT_CHIP_ID)?.textContent || null,
-          inDom: !!document.getElementById(PIVOT_CHIP_ID),
+          chipText: chip?.textContent || null,
+          chipState: chip?.dataset.msrcHelperChipState || null,
+          inDom: !!chip,
           pivots: findPivotButtons().length,
           waitingCount: waitingState.cases.length,
           active: waitingState.active,
         },
+        meta: { state: metaLastState },
       },
     })
   );
@@ -555,26 +917,16 @@ window.addEventListener("msrc-helper-debug", () => {
 /* ---------------- native column widths (one-shot, drag-forfeit) ---------------- */
 
 // The portal ships wasteful fixed tracks: both date columns 200px for a
-// ~140px timestamp and Bounty 220px for a short amount — that wasted space is
-// what makes the appended Ext ID/CVE columns stretch the scrollbar.
-// Sizing is applied ONCE per header set and never re-applied to a column the
-// user has dragged (pointerdown forfeits it), so native drag-resize keeps
-// working — the old resize loop that fought the drag is gone for good.
-// Virtualized rows appear during scroll; each new row's cells are styled once
-// (dataset marker), skipped for forfeited columns.
+// ~140px timestamp and Bounty 220px for a short amount. Sizing is applied
+// ONCE per header set and never re-applied to a column the user has dragged
+// (pointerdown forfeits it), so native drag-resize keeps working.
 const NATIVE_COLUMN_TARGETS: Record<string, number> = {
   "created on": 145,
   "last modified": 145,
-  // bounty cells hold enum text; 160 fits 18 uppercase chars in the real
-  // 12px Segoe UI cell font ("AWARDED_REVIEWED" measures 142)
   bounty: 160,
   "report id": 98,
-  // security impact values are long ("Remote Code Execution" 150px) and the
-  // portal ships the column at 100 — natively truncated
   "security impact": 150,
-  status: 140, // "Complete Duplicate" measures 136
-  // "message info" stays native: its label already measures 98px and the
-  // portal ships it truncated at 70 — narrowing it further would look worse
+  status: 140,
 };
 
 const SIZED_ATTR = "data-msrc-helper-sized";
@@ -609,18 +961,25 @@ function sizeColumn(headers: HTMLElement[], index: number, px: number): void {
 function sizeNativeColumns(): void {
   const headers = Array.from(document.querySelectorAll('[role="columnheader"], th')) as HTMLElement[];
   if (headers.length === 0) return;
-  const fingerprint = headers.map(normalizedHeaderName).join("|") + "#" + Array.from(forfeitedColumns).join(",");
+  const fingerprint =
+    headers.map(normalizedHeaderName).join("|") +
+    "#" +
+    Array.from(forfeitedColumns).join(",");
   if (fingerprint === widthFingerprint) {
     // rows may have appeared since (virtualization) — top up new cells only
     for (const [name, px] of Object.entries(NATIVE_COLUMN_TARGETS)) {
-      const index = headers.findIndex((h, i) => !forfeitedColumns.has(i) && normalizedHeaderName(h) === name);
+      const index = headers.findIndex(
+        (header, i) => !forfeitedColumns.has(i) && normalizedHeaderName(header) === name
+      );
       if (index >= 0) sizeColumn(headers, index, px);
     }
     return;
   }
   widthFingerprint = fingerprint;
   for (const [name, px] of Object.entries(NATIVE_COLUMN_TARGETS)) {
-    const index = headers.findIndex((h, i) => !forfeitedColumns.has(i) && normalizedHeaderName(h) === name);
+    const index = headers.findIndex(
+      (header, i) => !forfeitedColumns.has(i) && normalizedHeaderName(header) === name
+    );
     if (index >= 0) sizeColumn(headers, index, px);
   }
   // the user's drag on a header column forfeits our sizing for it, forever
@@ -636,6 +995,26 @@ function sizeNativeColumns(): void {
   );
 }
 
+const HELPER_SELECTOR = `#${PIVOT_CHIP_ID},[${EXT_CELL_ATTR}],[${WAITING_ROW_ATTR}],[${WAITING_LAYER_ATTR}]`;
+
+function mutationCameFromHelper(records: MutationRecord[]): boolean {
+  for (const record of records) {
+    const target = record.target instanceof Element ? record.target : record.target.parentElement;
+    if (target?.closest(HELPER_SELECTOR)) continue; // churn inside our own subtree
+    const addedExternal = Array.from(record.addedNodes).some(
+      (node) => !(node instanceof Element && node.closest(HELPER_SELECTOR))
+    );
+    // A helper cell/header removed from a portal-owned parent means the SPA
+    // reconciled over us. Our own teardown removes from inside the layer.
+    const removedHelper = Array.from(record.removedNodes).some(
+      (node) => node instanceof Element && node.closest(HELPER_SELECTOR)
+    );
+    if (addedExternal || removedHelper) return true;
+    if (record.removedNodes.length > 0) return true;
+  }
+  return false;
+}
+
 function mountListTools(): void {
   let timer = 0;
   const schedule = () => {
@@ -646,19 +1025,32 @@ function mountListTools(): void {
       sizeNativeColumns();
     }, 600);
   };
-  // The SPA re-renders freely; every structural change re-syncs the chip.
-  new MutationObserver(schedule).observe(document.body, {
+  listRefresh = schedule;
+  // The SPA re-renders freely; every portal structural change re-syncs. Our
+  // own appended headers/cells/rows must not schedule the sync that then
+  // tears those same nodes down again.
+  new MutationObserver((records) => {
+    if (mutationCameFromHelper(records)) schedule();
+  }).observe(document.body, {
     childList: true,
     subtree: true,
   });
-  // Coming back to the tab is the natural moment to refresh the count.
+  // Coming back to the tab is the natural moment to refresh the count after
+  // sleep or a portal-side token renewal.
   window.addEventListener("focus", schedule);
+  window.addEventListener("online", schedule);
+  window.addEventListener("msrc-helper-refresh", schedule);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") schedule();
   });
+  // A previous instance may have left its Waiting overlay and hidden native
+  // rows behind. Restore the portal's grid before the first sync.
+  if (document.querySelector(`[${WAITING_LAYER_ATTR}],[${WAITING_ROW_ATTR}]`)) {
+    void applyWaitingView(false);
+  }
   schedule();
 
-  // The portal itself has no "/" binding (verified against its bundles).
+  // The portal itself has no "/" binding.
   document.addEventListener(
     "keydown",
     (e) => {
@@ -687,28 +1079,25 @@ function mountListTools(): void {
 /* ---------------- bootstrap ---------------- */
 
 function start(): void {
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (msg?.type === "querySnapshot") {
-      sendResponse(readMsalEntries());
-      return false;
-    }
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id) return false;
     if (msg?.type === "apiGet") {
       return handleApiGet(msg.url, msg.body, sendResponse);
+    }
+    if (msg?.type === "getPortalAuth") {
+      void readPortalAuthSignal().then(sendResponse);
+      return true;
+    }
+    if (msg?.type === "authStateChanged") {
+      metaRetryAfter = 0; // a new auth state deserves a fresh meta request
+      listRefresh?.();
+      sendResponse(true);
+      return false;
     }
     return false;
   });
 
-  void bootstrapSeed().finally(() => {
-    // document_start: the SPA bundle loads and parses after this script, so
-    // by DOMContentLoaded the (possibly seeded) tokens are current — publish.
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", () => pushSnapshot(), { once: true });
-    } else {
-      pushSnapshot();
-    }
-    window.addEventListener("pagehide", () => pushSnapshot());
-    window.setInterval(() => pushSnapshot(), 5 * 60 * 1000);
-  });
+  startAuthHeartbeat();
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => mountListTools(), { once: true });
