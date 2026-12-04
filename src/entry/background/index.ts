@@ -1,41 +1,53 @@
 // MSRC Helper — background service worker.
 //
-// Three responsibilities:
+// Authentication is portal-owned. The extension never seeds MSAL storage,
+// stores a refresh token, or mints an access token. The page-world proxy
+// follows the Authorization header on the portal's own API traffic; every
+// helper API call is relayed through a live portal tab. With no authenticated
+// portal tab, data responses say auth_required (or pending) and the badge
+// shows a cached count, never a fabricated live one.
 //
-// 1. Session seeding. The portal (msrc.microsoft.com) caches its MSAL tokens
-//    in sessionStorage, which Chrome partitions per tab: a new tab has no
-//    tokens and gets bounced to an interactive B2C login. Any logged-in
-//    portal tab publishes its msal.* snapshot; this worker caches it in
-//    chrome.storage.session (memory-only) and serves it to fresh tabs before
-//    the SPA boots.
-//
-// 2. Awaiting computation. "Awaiting" = reports whose latest thread message
-//    is the researcher's own — a dimension the portal UI does not offer. The
-//    list-page chip and the popup dashboard both consume it. These calls are
-//    proxied through a portal tab's content script (see src/entry/proxy)
-//    because the APIs reject extension-origin requests.
-//
-// 3. Notification badge. The refresh token is persisted in
-//    chrome.storage.local so it survives browser restarts (the same trick
-//    mail-checker extensions use); an alarm mints fresh access tokens from
-//    it every 15 minutes and polls the unread-notification count, shown on
-//    the toolbar icon. Works with no portal tab open.
+// Data caches are scoped to the account proven by token claims. A same-account
+// token gap keeps last-good rows and labels them stale. An observed account
+// switch or a confirmed logout clears the caches.
 
-const SNAPSHOT_KEY = "msalSnapshot";
-const PERSISTENT_SNAPSHOT_KEY = "msalSnapshotPersistent";
+import { AuthSnapshot } from "../../lib/auth";
+import {
+  AuthDecision,
+  AuthSession,
+  ConsumerState,
+  LOGOUT_CONFIRM_MS,
+  PersistedAuth,
+  PortalSignal,
+} from "../../lib/session";
+import { isRecord } from "../../lib/validate";
+
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
 const MSRC_URLS = [MSRC_ORIGIN + "/*"];
 const MESSAGE_API = "https://api.msrc.microsoft.com/message";
 const NOTIFICATION_API = "https://api.msrc.microsoft.com/portal/v2.0/notification";
-const B2C_TOKEN_ENDPOINT =
-  "https://msrcweb.b2clogin.com/msrcweb.onmicrosoft.com/b2c_1a_multitenant_signupsignin/oauth2/v2.0/token";
-const B2C_CLIENT_ID = "1d13e529-99b8-48fe-a77d-844853ae25bf";
-const B2C_SCOPE = "https://msrcweb.onmicrosoft.com/msrc-api/user_impersonation openid profile";
+const GRAPHQL_API = "https://api.msrc.microsoft.com/portalgraphql/v2.0";
 const CHUNK = 40; // ids per `in (...)` query, keeps URLs short
 const PAGE = 100; // the API rejects $top above 100
+const GQL_BATCH = 20;
 const POLL_ALARM = "msrc-notify-poll";
+const LOGOUT_ALARM = "msrc-auth-logout-check";
 
-type Snapshot = Record<string, string>;
+const AUTH_STATE_KEY = "authState";
+const AWAITING_CACHE_KEY = "awaitingCache";
+const NEW_MESSAGES_CACHE_KEY = "newMessagesCache";
+const BOARD_CACHE_KEY = "boardCache";
+const NOTIFICATION_CACHE_KEY = "notificationCache";
+// Previous builds wrote MSAL snapshots (including a refresh token in
+// chrome.storage.local). Nothing reads them now; remove them on startup so a
+// credential from the old flow does not sit at rest.
+const LEGACY_SESSION_SNAPSHOT = "msalSnapshot";
+const LEGACY_PERSISTENT_SNAPSHOT = "msalSnapshotPersistent";
+
+const REPORT_FIELDS = "reportNumber title status externalId ticketNumber securityImpact lastActivityOn";
+const BOARD_FIELDS =
+  "reportNumber externalId title status severity securityImpact bounty createdOn lastActivityOn";
+const MESSAGE_FIELDS = "reportNumber title status externalId";
 
 interface PortalMessage {
   reportNumber: string;
@@ -51,6 +63,9 @@ interface PortalReport {
   status?: string;
   ticketNumber?: string;
   securityImpact?: string;
+  severity?: string;
+  bounty?: string;
+  createdOn?: string;
   lastActivityOn?: string;
 }
 
@@ -58,623 +73,23 @@ interface AwaitingCase {
   vuln: string;
   title: string;
   status: string;
-  waitedSince: string; // ISO timestamp of the researcher's latest message
+  waitedSince: string;
 }
 
-// Top-level code runs on every service-worker start. Content scripts are
-// "untrusted contexts" and can only read storage.session after the access
-// level is widened — do it before anything else.
-chrome.storage.session.setAccessLevel({
-  accessLevel: "TRUSTED_AND_UNTRUSTED_CONTEXTS",
-});
-
-/* ---------------- session seeding ---------------- */
-
-async function readSnapshot(): Promise<Snapshot | undefined> {
-  const stored = await chrome.storage.session.get(SNAPSHOT_KEY);
-  return stored[SNAPSHOT_KEY] as Snapshot | undefined;
+interface AwaitingCache {
+  account: string | null;
+  cases: AwaitingCase[];
+  cves: Record<string, string>;
+  fetchedAt: number;
+  newestKey: string;
 }
 
-// Fallback when the cached snapshot is missing: ask live portal tabs directly.
-async function liveTabSnapshot(): Promise<Snapshot | undefined> {
-  const tabs = await chrome.tabs.query({ url: MSRC_URLS });
-  for (const tab of tabs) {
-    if (tab.id === undefined) continue;
-    try {
-      const snap = (await chrome.tabs.sendMessage(tab.id, {
-        type: "querySnapshot",
-      })) as Snapshot | undefined;
-      if (snap && Object.keys(snap).length > 0) return snap;
-    } catch {
-      // tab not answering (content script not injected yet) — try the next
-    }
-  }
-  return undefined;
-}
-
-// Defense in depth: snapshots may only come from our own content script
-// running on the MSRC portal. Runtime messages are extension-internal
-// anyway; this guards against future wiring mistakes.
-function isMsrcSender(sender: chrome.runtime.MessageSender): boolean {
-  try {
-    return !!sender.url && new URL(sender.url).origin === MSRC_ORIGIN;
-  } catch {
-    return false;
-  }
-}
-
-/* ---------------- portal API access (page-origin proxy) ---------------- */
-
-// Every API call goes through a portal tab: its isolated-world script relays
-// to the MAIN-world proxy, whose XHR carries the page origin. The requesting
-// tab is recorded here before each compute job (single-flight, so plain
-// module state is safe) and tried first — its message port is alive by
-// definition, which keeps this working right after extension reloads, when
-// other tabs may still host orphaned content scripts with dead ports.
-let proxyTabId: number | undefined;
-
-async function portalApiGet<T>(url: string, attempts = 3, body?: string): Promise<T> {
-  const tabs = await chrome.tabs.query({ url: MSRC_URLS });
-  const ordered = tabs
-    .filter((t) => t.id !== undefined && t.id === proxyTabId)
-    .concat(tabs.filter((t) => t.id !== proxyTabId));
-  let lastError: unknown = null;
-  for (const tab of ordered) {
-    if (tab.id === undefined) continue;
-    // The portal sheds requests intermittently; one transient XHR error
-    // must not kill a whole multi-page compute — retry each tab a few
-    // times before moving on to the next one. Callers doing best-effort
-    // work (enrichment) pass attempts=1 and fail fast instead.
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      if (attempt > 0) {
-        const { promise: backoff, resolve: wake } = Promise.withResolvers<void>();
-        setTimeout(wake, 400 * attempt);
-        await backoff;
-      }
-      try {
-        const resp = (await chrome.tabs.sendMessage(tab.id, {
-          type: "apiGet",
-          url,
-          body,
-        })) as {
-          status?: number;
-          body?: T;
-          error?: string;
-        };
-        if (resp?.error) throw new Error(resp.error);
-        if (!resp || resp.status !== 200) throw new Error(`api ${resp?.status}`);
-        return resp.body as T;
-      } catch (e) {
-        lastError = e;
-      }
-    }
-  }
-  throw new Error(`no portal tab answered: ${String(lastError)}`);
-}
-
-async function pagedMessages(filter: string): Promise<PortalMessage[]> {
-  const all: PortalMessage[] = [];
-  for (let skip = 0; skip < 500; skip += PAGE) {
-    const url =
-      `${MESSAGE_API}?$orderBy=createdOn%20desc` +
-      `&$filter=${encodeURIComponent(filter)}&$top=${PAGE}&$skip=${skip}`;
-    const body = await portalApiGet<{ value?: PortalMessage[] }>(url);
-    const value = body.value || [];
-    all.push(...value);
-    if (value.length < PAGE) break; // last page
-  }
-  return all;
-}
-
-// The REST /portal/v2.0/vulnerabilityReport endpoint 403s page-origin
-// requests (its CORS story changes day to day), but the GraphQL endpoint
-// serves the same data reliably. Filter shape and the or-chain batching
-// (the `in` operator trips the server's field-cost limit; or-chains of eq
-// at 20 ids do not) were verified against the live API.
-const GRAPHQL_API = "https://api.msrc.microsoft.com/portalgraphql/v2.0";
-const GQL_BATCH = 20;
-
-async function fetchReports(ids: string[]): Promise<PortalReport[]> {
-  const out: PortalReport[] = [];
-  for (let i = 0; i < ids.length; i += GQL_BATCH) {
-    const batch = ids.slice(i, i + GQL_BATCH);
-    const alternatives = batch
-      .map((id) => `{ reportNumber: { eq: "${id}" } }`)
-      .join(",");
-    const query =
-      `query { vulnerabilityReports(where: { or: [${alternatives}] }, take: ${batch.length})` +
-      ` { items { reportNumber title status externalId ticketNumber securityImpact lastActivityOn } } }`;
-    const resp = await portalApiGet<{ data?: { vulnerabilityReports?: { items?: PortalReport[] } }; errors?: Array<{ message: string }> }>(
-      GRAPHQL_API,
-      1, // best effort — enrichment must not break the awaiting set
-      JSON.stringify({ query })
-    );
-    if (resp?.errors?.length) throw new Error(resp.errors[0].message);
-    out.push(...(resp?.data?.vulnerabilityReports?.items || []));
-  }
-  return out;
-}
-
-// Run `fn` over the id list in chunks so `in (...)` URLs stay short.
-async function inChunks<T>(ids: string[], fn: (chunk: string[]) => Promise<T[]>): Promise<T[]> {
-  const out: T[] = [];
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    out.push(...(await fn(ids.slice(i, i + CHUNK))));
-  }
-  return out;
-}
-
-/* ---------------- awaiting computation ---------------- */
-
-// Note: the API silently ignores `senderName ne 'MSRC'` filters, so "my
-// messages" queries actually return everyone's. That is fine here — both
-// steps below only need per-report message ordering, not filtering.
-async function computeAwaiting(): Promise<{ cases: AwaitingCase[]; cves: Record<string, string> }> {
-  // Step 1: newest messages first, across all reports that have any thread.
-  // The same pages feed two consumers: per-report message ordering below,
-  // and CVE extraction (MSRC delivers assigned CVE numbers inside ordinary
-  // thread messages — there is no structured field for them).
-  const mine = await pagedMessages("conversationId eq null");
-  const lastMine = new Map<string, string>(); // reportNumber -> createdOn of its newest message
-  for (const m of mine) {
-    if (!lastMine.has(m.reportNumber)) lastMine.set(m.reportNumber, m.createdOn);
-  }
-  if (lastMine.size === 0) return { cases: [], cves: {} };
-
-  // CVE extraction: collect per-report ids, then drop boilerplate. Message
-  // templates cite the same CVE across many threads (e.g. a policy example);
-  // an id that shows up on more than three different reports is noise, not
-  // an assignment.
-  const perReport = new Map<string, string[]>();
-  const reportCount = new Map<string, number>();
-  for (const m of mine) {
-    const found = (m.body || "").match(/CVE-\d{4}-\d{4,7}/gi) || [];
-    if (found.length === 0) continue;
-    const seen = perReport.get(m.reportNumber) || [];
-    for (const raw of found) {
-      const cve = raw.toUpperCase();
-      if (seen.includes(cve)) continue; // already counted for this report
-      seen.push(cve);
-      reportCount.set(cve, (reportCount.get(cve) || 0) + 1);
-    }
-    perReport.set(m.reportNumber, seen);
-  }
-  const cves: Record<string, string> = {};
-  for (const [rn, list] of perReport) {
-    const real = list.filter((cve) => (reportCount.get(cve) || 0) <= 3);
-    if (real.length > 0) cves[rn] = real.join(", ");
-  }
-
-  // Step 2: the sender of each report's newest message decides direction —
-  // anything other than "MSRC" means the researcher spoke last.
-  const rns = Array.from(lastMine.keys());
-  const msgs = await inChunks(rns, (chunk) =>
-    pagedMessages(`conversationId eq null and reportNumber in ('${chunk.join("','")}')`)
-  );
-  const latest = new Map<string, PortalMessage>();
-  for (const m of msgs) {
-    if (!latest.has(m.reportNumber)) latest.set(m.reportNumber, m);
-  }
-  const waiting = Array.from(latest.entries())
-    .filter(([, message]) => message.senderName !== "MSRC")
-    .map(([rn]) => rn);
-  if (waiting.length === 0) return { cases: [], cves };
-
-  // Step 3: enrich with title/status for the popup dashboard and panel.
-  // Best effort via GraphQL — titles are cosmetic: the waiting ids and wait
-  // times from steps 1-2 are already complete.
-  try {
-    const reps = await fetchReports(waiting);
-    const byRn = new Map(reps.map((r) => [r.reportNumber, r]));
-    return {
-      cases: waiting.map((rn) => ({
-        vuln: rn,
-        title: byRn.get(rn)?.title || "",
-        status: byRn.get(rn)?.status || "",
-        waitedSince: lastMine.get(rn) || "",
-      })),
-      cves,
-    };
-  } catch (e) {
-    console.warn("MSRC helper: report enrichment unavailable, listing ids only", e);
-    return {
-      cases: waiting.map((rn) => ({
-        vuln: rn,
-        title: "",
-        status: "",
-        waitedSince: lastMine.get(rn) || "",
-      })),
-      cves,
-    };
-  }
-}
-
-/* ---------------- awaiting cache ---------------- */
-
-// The service worker is killed after ~30s idle, and module state dies with
-// it. The cache is therefore mirrored into chrome.storage.session (memory
-// only, cleared when the browser exits), so a fresh worker — and the chip's
-// first paint after a page refresh — still sees the last known count
-// instead of a misleading zero.
-const AWAITING_CACHE_KEY = "awaitingCache";
-
-const awaiting = {
-  cases: [] as AwaitingCase[],
-  cves: {} as Record<string, string>, // reportNumber -> extracted CVE ids
-  fetchedAt: 0,
-  newestKey: "", // identity of the newest thread message at last compute
-  inflight: null as Promise<AwaitingCase[]> | null,
-  loaded: false, // has storage state been read into memory?
-};
-
-async function loadAwaitingFromStorage(): Promise<void> {
-  if (awaiting.loaded) return;
-  awaiting.loaded = true;
-  try {
-    const stored = (await chrome.storage.session.get(AWAITING_CACHE_KEY))[AWAITING_CACHE_KEY] as
-      | { cases: AwaitingCase[]; cves?: Record<string, string>; fetchedAt: number; newestKey: string }
-      | undefined;
-    if (stored && stored.fetchedAt > 0) {
-      awaiting.cases = stored.cases;
-      awaiting.cves = stored.cves || {};
-      awaiting.fetchedAt = stored.fetchedAt;
-      awaiting.newestKey = stored.newestKey;
-    }
-  } catch {
-    // storage unavailable — start cold
-  }
-}
-
-async function saveAwaitingToStorage(): Promise<void> {
-  try {
-    await chrome.storage.session.set({
-      [AWAITING_CACHE_KEY]: {
-        cases: awaiting.cases,
-        cves: awaiting.cves,
-        fetchedAt: awaiting.fetchedAt,
-        newestKey: awaiting.newestKey,
-      },
-    });
-  } catch {
-    // best effort — an unpersisted cache only costs one recompute
-  }
-}
-
-async function cachedAwaiting() {
-  await loadAwaitingFromStorage();
-  return { cases: awaiting.cases, ageMs: Date.now() - awaiting.fetchedAt };
-}
-
-// The newest thread message of ANY sender fingerprints the whole computation:
-// a researcher reply (starts a wait) or an MSRC reply (ends one) both move
-// it. Verified against the live API: plain $top=1, no $select (this backend
-// 400s on unverified query options).
-async function newestMessageKey(): Promise<string> {
-  const url =
-    `${MESSAGE_API}?$orderBy=createdOn%20desc` +
-    `&$filter=${encodeURIComponent("conversationId eq null")}&$top=1`;
-  const body = await portalApiGet<{ value?: Array<{ id: string; createdOn: string }> }>(url);
-  const first = (body.value || [])[0];
-  return first ? `${first.id}|${first.createdOn}` : "";
-}
-
-function getAwaiting(requestingTabId?: number): Promise<AwaitingCase[]> {
-  if (awaiting.inflight) return awaiting.inflight;
-  const job = (async () => {
-    await loadAwaitingFromStorage();
-    proxyTabId = requestingTabId; // preferred proxy host for this job
-    let key = "";
-    try {
-      key = await newestMessageKey();
-    } catch {
-      // fingerprint probe failed — fall through to a full recompute
-    }
-    if (awaiting.fetchedAt > 0 && key !== "" && key === awaiting.newestKey) {
-      awaiting.fetchedAt = Date.now();
-      return awaiting.cases; // nothing changed since the last compute
-    }
-    const result = await computeAwaiting();
-    awaiting.cases = result.cases;
-    awaiting.cves = result.cves;
-    // An empty result is more likely a flaky fetch than a researcher with
-    // zero open questions — never mark it fresh, so the next request
-    // recomputes instead of serving it forever.
-    const trustworthy = key !== "" && result.cases.length > 0;
-    awaiting.fetchedAt = trustworthy ? Date.now() : 0;
-    awaiting.newestKey = key;
-    void saveAwaitingToStorage();
-    return result.cases;
-  })();
-  awaiting.inflight = job;
-  job.catch(() => undefined).finally(() => {
-    awaiting.inflight = null;
-  });
-  return job;
-}
-
-/* ---------------- message router ---------------- */
-
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  const fromPortalPage = isMsrcSender(sender);
-  const fromOwnExtension = sender.id === chrome.runtime.id;
-  void (async () => {
-    switch (msg?.type) {
-      case "getSnapshot": {
-        if (!fromPortalPage) {
-          sendResponse(undefined);
-          break;
-        }
-        let snap = await readSnapshot();
-        if (!snap || Object.keys(snap).length === 0) {
-          // session storage dies with the browser; the disk copy is what
-          // keeps a new tab logged in after a full restart. The access
-          // token inside may be expired — MSAL renews it from the RT.
-          snap = await readPersistentSnapshot();
-          if (snap && Object.keys(snap).length > 0) {
-            await chrome.storage.session.set({ [SNAPSHOT_KEY]: snap });
-          }
-        }
-        if (!snap || Object.keys(snap).length === 0) {
-          snap = await liveTabSnapshot();
-        }
-        if (!snap || Object.keys(snap).length === 0) {
-          // the source tab may still be re-injecting after an extension
-          // reload — give it one short second chance
-          const { promise: retryTick, resolve: tick } = Promise.withResolvers<void>();
-          setTimeout(tick, 300);
-          await retryTick;
-          snap = await liveTabSnapshot();
-        }
-        sendResponse(snap && Object.keys(snap).length > 0 ? snap : undefined);
-        break;
-      }
-      case "pushSnapshot": {
-        if (!fromPortalPage) {
-          sendResponse(false);
-          break;
-        }
-        const entries = msg.entries as Snapshot;
-        if (entries && Object.keys(entries).length > 0) {
-          await chrome.storage.session.set({ [SNAPSHOT_KEY]: entries });
-          await persistSnapshot(entries); // refresh token at rest for the badge
-          void pollNotifications(); // fresh login — update the badge now
-        } else if (msg.loggedOut === true) {
-          // this tab HAD msal keys and lost them — a real portal logout
-          await chrome.storage.session.remove(SNAPSHOT_KEY);
-          await chrome.storage.local.remove(PERSISTENT_SNAPSHOT_KEY);
-          await chrome.action.setBadgeText({ text: "" });
-        }
-        // an empty push from a tab that never had keys is ignored: the
-        // persisted session must survive login redirects and failed seeding
-        sendResponse(true);
-        break;
-      }
-      case "getAwaitingCached": {
-        // instant cache-only read for first-paint rendering
-        if (!fromOwnExtension) {
-          sendResponse({ error: "forbidden" });
-          break;
-        }
-        void cachedAwaiting().then(sendResponse);
-        break;
-      }
-      case "getReportMeta": {
-        // short MSRC case ids (externalId) for the list-page column
-        if (!fromOwnExtension) {
-          sendResponse({ error: "forbidden" });
-          break;
-        }
-        try {
-          const ids = (msg.ids as string[]) || [];
-          const reps = await fetchReports(ids);
-          const records: Record<string, { ext: string; title: string; status: string; ticket: string; impact: string }> = {};
-          for (const r of reps) {
-            records[r.reportNumber] = {
-              ext: r.externalId || "",
-              title: r.title || "",
-              status: r.status || "",
-              ticket: r.ticketNumber || "",
-              impact: r.securityImpact || "",
-            };
-          }
-          await loadAwaitingFromStorage(); // cves ride the awaiting cache
-          sendResponse({ records, cves: awaiting.cves });
-        } catch (e) {
-          sendResponse({ error: String(e) });
-        }
-        break;
-      }
-      case "getAwaiting": {
-        if (!fromOwnExtension) {
-          sendResponse({ error: "forbidden" });
-          break;
-        }
-        try {
-          sendResponse({ cases: await getAwaiting(sender.tab?.id) });
-        } catch (e) {
-          sendResponse({ error: String(e) });
-        }
-        break;
-      }
-      case "getNewMessages": {
-        if (!fromOwnExtension) {
-          sendResponse({ error: "forbidden" });
-          break;
-        }
-        try {
-          sendResponse({ cases: await loadNewMessages() });
-        } catch (e) {
-          sendResponse({ error: String(e) });
-        }
-        break;
-      }
-      case "getBoardData": {
-        if (!fromOwnExtension) {
-          sendResponse({ error: "forbidden" });
-          break;
-        }
-        try {
-          sendResponse({ reports: await loadBoard() });
-        } catch (e) {
-          sendResponse({ error: String(e) });
-        }
-        break;
-      }
-      default:
-        sendResponse(undefined);
-    }
-  })();
-  return true; // keep the channel open for the async sendResponse
-});
-
-/* ---------------- notification badge ---------------- */
-
-// The portal APIs reject chrome-extension:// origins server-side, but the
-// host_permissions above let the worker reach them; a DNR rule rewrites the
-// Origin header to the portal's so the server accepts the request. This is
-// what lets the badge poll run with no portal tab open.
-const DNR_RULE_IDS = [100, 101];
-
-async function installOriginRules(): Promise<void> {
-  const rules: chrome.declarativeNetRequest.Rule[] = [
-    {
-      id: DNR_RULE_IDS[0],
-      priority: 1,
-      action: {
-        type: "modifyHeaders" as chrome.declarativeNetRequest.RuleActionType,
-        requestHeaders: [
-          {
-            header: "Origin",
-            operation: "set" as chrome.declarativeNetRequest.HeaderOperation,
-            value: MSRC_ORIGIN,
-          },
-        ],
-      },
-      condition: {
-        urlFilter: "||api.msrc.microsoft.com/",
-        // no resourceTypes: a service-worker fetch is often "other", and an
-        // xmlhttprequest-only rule would never rewrite Origin
-        initiatorDomains: [chrome.runtime.id],
-      },
-    },
-    {
-      id: DNR_RULE_IDS[1],
-      priority: 1,
-      action: {
-        type: "modifyHeaders" as chrome.declarativeNetRequest.RuleActionType,
-        requestHeaders: [
-          {
-            header: "Origin",
-            operation: "set" as chrome.declarativeNetRequest.HeaderOperation,
-            value: MSRC_ORIGIN,
-          },
-        ],
-      },
-      condition: {
-        urlFilter: "||msrcweb.b2clogin.com/",
-        initiatorDomains: [chrome.runtime.id],
-      },
-    },
-  ];
-  try {
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: DNR_RULE_IDS,
-      addRules: rules,
-    });
-  } catch (e) {
-    console.warn("MSRC helper: DNR rules unavailable", e);
-  }
-}
-
-// The persistent snapshot (chrome.storage.local, survives restarts) holds the
-// refresh token so the badge keeps working after a browser restart — the same
-// approach mail-checker extensions use. Deliberate trade-off: the RT is at
-// rest in the profile's extension storage; it never leaves the machine.
-async function readPersistentSnapshot(): Promise<Snapshot | undefined> {
-  const stored = await chrome.storage.local.get(PERSISTENT_SNAPSHOT_KEY);
-  return stored[PERSISTENT_SNAPSHOT_KEY] as Snapshot | undefined;
-}
-
-async function persistSnapshot(entries: Snapshot): Promise<void> {
-  try {
-    await chrome.storage.local.set({ [PERSISTENT_SNAPSHOT_KEY]: entries });
-  } catch {
-    // best effort — the badge simply pauses until the next portal login
-  }
-}
-
-function refreshTokenFrom(snapshot: Snapshot | undefined): string | null {
-  if (!snapshot) return null;
-  // Match the key, not the secret shape: B2C refresh tokens are often "eyJ"
-  // too, so a "0." prefix heuristic returns null and the badge never polls.
-  for (const [key, value] of Object.entries(snapshot)) {
-    if (!key.includes("|refreshtoken|")) continue;
-    try {
-      const parsed: unknown = JSON.parse(value);
-      if (parsed && typeof parsed === "object" && "secret" in parsed) {
-        const secret = (parsed as { secret: unknown }).secret;
-        if (typeof secret === "string" && secret.length > 20) return secret;
-      }
-    } catch {
-      // not a JSON value — skip
-    }
-  }
-  return null;
-}
-
-let mintedToken: { token: string; expiresAt: number } | null = null;
-
-// B2C rotates the refresh token on use. The response's new RT must replace
-// the one at rest, or the next poll (and every poll after a restart) fails.
-async function persistRotatedRefreshToken(rotated: string): Promise<void> {
-  const snapshot = await readPersistentSnapshot();
-  if (!snapshot) return;
-  const next: Snapshot = { ...snapshot };
-  let changed = false;
-  for (const [key, value] of Object.entries(snapshot)) {
-    if (!key.includes("|refreshtoken|")) continue;
-    try {
-      const parsed: unknown = JSON.parse(value);
-      if (!parsed || typeof parsed !== "object" || !("secret" in parsed)) continue;
-      const updated = { ...parsed, secret: rotated };
-      next[key] = JSON.stringify(updated);
-      changed = true;
-    } catch {
-      // leave the entry untouched
-    }
-  }
-  if (!changed) return;
-  await persistSnapshot(next);
-  await chrome.storage.session.set({ [SNAPSHOT_KEY]: next });
-}
-
-async function mintAccessToken(): Promise<string | null> {
-  if (mintedToken && mintedToken.expiresAt > Date.now() + 60_000) {
-    return mintedToken.token;
-  }
-  const rt = refreshTokenFrom(await readPersistentSnapshot());
-  if (!rt) return null;
-  const body =
-    `client_id=${B2C_CLIENT_ID}&grant_type=refresh_token` +
-    `&refresh_token=${encodeURIComponent(rt)}&scope=${encodeURIComponent(B2C_SCOPE)}`;
-  const resp = await fetch(B2C_TOKEN_ENDPOINT, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
-  if (!resp.ok) {
-    mintedToken = null; // RT expired — badge pauses until the next portal login
-    return null;
-  }
-  const raw: unknown = await resp.json();
-  if (!raw || typeof raw !== "object") return null;
-  const access = "access_token" in raw ? raw.access_token : undefined;
-  if (typeof access !== "string" || !access) return null;
-  const expiresIn = "expires_in" in raw && typeof raw.expires_in === "number" ? raw.expires_in : 3600;
-  const rotated = "refresh_token" in raw && typeof raw.refresh_token === "string" ? raw.refresh_token : null;
-  if (rotated && rotated !== rt) await persistRotatedRefreshToken(rotated);
-  mintedToken = { token: access, expiresAt: Date.now() + expiresIn * 1000 };
-  return mintedToken.token;
+interface AwaitingResponse {
+  cases: AwaitingCase[];
+  state: ConsumerState;
+  error?: string;
+  cachedAt?: number;
+  ageMs?: number;
 }
 
 interface NewMessageCase {
@@ -685,104 +100,11 @@ interface NewMessageCase {
   createdOn: string;
 }
 
-// Service-worker fetch against the message API. The DNR rules rewrite Origin
-// so this works without a portal tab, like the badge poll.
-async function swPagedMessages(filter: string, maxPages = 20): Promise<PortalMessage[]> {
-  const token = await mintAccessToken();
-  if (!token) throw new Error("no session — open the portal once");
-  const all: PortalMessage[] = [];
-  for (let skip = 0; skip < maxPages * PAGE; skip += PAGE) {
-    const url =
-      `${MESSAGE_API}?$orderBy=createdOn%20desc` +
-      `&$filter=${encodeURIComponent(filter)}&$top=${PAGE}&$skip=${skip}`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-    });
-    if (!resp.ok) throw new Error(`api ${resp.status}`);
-    const raw: unknown = await resp.json();
-    if (!raw || typeof raw !== "object" || !("value" in raw) || !Array.isArray(raw.value)) break;
-    const page = raw.value.filter(
-      (m): m is PortalMessage =>
-        !!m && typeof m === "object" && "reportNumber" in m && typeof m.reportNumber === "string"
-    );
-    all.push(...page);
-    if (page.length < PAGE) break;
-  }
-  return all;
-}
-
-// Popup list: a case has a new message when MSRC sent its latest thread
-// message — the exact opposite of the Waiting set, from the message API
-// itself. The notification feed's read flag proved unreliable (it reported
-// zero while threads had fresh MSRC replies), so it is not used here. The
-// toolbar badge still counts unread notifications.
-async function loadNewMessages(): Promise<NewMessageCase[]> {
-  const token = await mintAccessToken();
-  if (!token) throw new Error("no session — open the portal once");
-  const messages = await swPagedMessages("conversationId eq null");
-  const latest = new Map<string, PortalMessage>();
-  for (const m of messages) {
-    if (!latest.has(m.reportNumber)) latest.set(m.reportNumber, m);
-  }
-  const fresh = Array.from(latest.entries()).filter(
-    ([, message]) => message.senderName === "MSRC"
-  );
-  fresh.sort((a, b) => Date.parse(b[1].createdOn) - Date.parse(a[1].createdOn));
-  const cases: NewMessageCase[] = fresh.map(([rn, message]) => ({
-    vuln: rn,
-    extId: "",
-    title: "",
-    status: "",
-    createdOn: message.createdOn,
-  }));
-  if (cases.length === 0) return cases;
-  try {
-    // same or-eq GraphQL batch as the grid columns, but over a direct
-    // service-worker fetch (no portal tab needed)
-    for (let i = 0; i < cases.length; i += GQL_BATCH) {
-      const batch = cases.slice(i, i + GQL_BATCH);
-      const alternatives = batch
-        .map((c) => `{ reportNumber: { eq: "${c.vuln}" } }`)
-        .join(",");
-      const query =
-        `query { vulnerabilityReports(where: { or: [${alternatives}] }, take: ${batch.length})` +
-        ` { items { reportNumber title status externalId } } }`;
-      const resp = await fetch(GRAPHQL_API, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({ query }),
-      });
-      if (!resp.ok) continue;
-      const raw: unknown = await resp.json();
-      if (!raw || typeof raw !== "object" || !("data" in raw)) continue;
-      const data = raw.data;
-      if (!data || typeof data !== "object" || !("vulnerabilityReports" in data)) continue;
-      const reports = data.vulnerabilityReports;
-      if (!reports || typeof reports !== "object" || !("items" in reports)) continue;
-      const items = reports.items;
-      if (!Array.isArray(items)) continue;
-      const byRn = new Map<string, PortalReport>();
-      for (const item of items) {
-        if (!item || typeof item !== "object") continue;
-        if (!("reportNumber" in item) || typeof item.reportNumber !== "string") continue;
-        byRn.set(item.reportNumber, item as PortalReport);
-      }
-      for (const c of batch) {
-        const report = byRn.get(c.vuln);
-        if (!report) continue;
-        c.title = report.title || "";
-        c.status = report.status || "";
-        c.extId = report.externalId || "";
-      }
-    }
-  } catch {
-    // enrichment is cosmetic — ids and dates are already complete
-  }
-  return cases;
+interface NewMessagesResponse {
+  cases: NewMessageCase[];
+  state: ConsumerState;
+  error?: string;
+  cachedAt?: number;
 }
 
 interface BoardReport {
@@ -798,116 +120,1021 @@ interface BoardReport {
   cve: string;
 }
 
-// Dashboard data: every report, newest first, straight from the service
-// worker. The `order` argument is dropped on a 400 and paging restarts
-// unordered — sorting is redone client-side anyway. CVE ids join from the
-// message-derived awaiting cache when it exists.
-async function loadBoard(): Promise<BoardReport[]> {
-  const token = await mintAccessToken();
-  if (!token) throw new Error("no session — open the portal once");
-  const fields = "reportNumber externalId title status severity securityImpact bounty createdOn lastActivityOn";
+interface BoardResponse {
+  reports: BoardReport[];
+  state: ConsumerState;
+  error?: string;
+  cachedAt?: number;
+}
 
-  // The server now rejects plain take/skip paging without a `where` (its
-  // validation drifts), but or-eq chains on reportNumber have worked in
-  // production for the grid enrichment for months. Enumerate the ids from
-  // the message API — every report with a thread — then batch them through
-  // the or-eq shape. Reports with no thread yet are not listed.
-  const messages = await swPagedMessages("conversationId eq null");
-  const ids = Array.from(new Set(messages.map((m) => m.reportNumber).filter(Boolean)));
-  const out: BoardReport[] = [];
-  for (let i = 0; i < ids.length; i += GQL_BATCH) {
-    const batch = ids.slice(i, i + GQL_BATCH);
-    const alternatives = batch
-      .map((id) => `{ reportNumber: { eq: "${id}" } }`)
-      .join(",");
-    const resp = await fetch(GRAPHQL_API, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        query:
-          `query { vulnerabilityReports(where: { or: [${alternatives}] }, take: ${batch.length})` +
-          ` { items { ${fields} } } }`,
-      }),
+interface DataCache {
+  account: string | null;
+  fetchedAt: number;
+  value: unknown;
+}
+
+interface PortalAuthSignal {
+  hasMsalKeys: boolean;
+  everHadMsal: boolean;
+  auth: AuthSnapshot | null;
+}
+
+interface PortalEvidence {
+  total: number;
+  answered: number;
+  anyKeys: boolean;
+  freshToken: boolean;
+  auth: AuthSnapshot | null;
+}
+
+interface ApiReply<T> {
+  status?: number;
+  body?: T;
+  error?: string;
+  auth?: unknown;
+  retried?: boolean;
+}
+
+/* ---------------- shared validation ---------------- */
+
+function normalizeAuthSnapshot(raw: unknown): AuthSnapshot | null {
+  if (!isRecord(raw)) return null;
+  const state = raw.state;
+  if (state !== "ok" && state !== "expired" && state !== "missing" && state !== "rejected") {
+    return null;
+  }
+  const account =
+    typeof raw.account === "string" && raw.account.length > 0 && raw.account.length <= 512
+      ? raw.account
+      : null;
+  const expiresAt =
+    typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt) ? raw.expiresAt : 0;
+  const capturedAt =
+    typeof raw.capturedAt === "number" && Number.isFinite(raw.capturedAt) ? raw.capturedAt : 0;
+  const hasToken = typeof raw.hasToken === "boolean" ? raw.hasToken : state !== "missing";
+  return { state, account, expiresAt, capturedAt, hasToken };
+}
+
+function readPersistedAuth(raw: unknown): PersistedAuth | undefined {
+  if (!isRecord(raw)) return undefined;
+  const phase =
+    raw.phase === "ready" || raw.phase === "pending" || raw.phase === "auth_required" || raw.phase === "unknown"
+      ? raw.phase
+      : "unknown";
+  const account = typeof raw.account === "string" && raw.account ? raw.account : null;
+  const lastOkAt =
+    typeof raw.lastOkAt === "number" && Number.isFinite(raw.lastOkAt) && raw.lastOkAt > 0
+      ? raw.lastOkAt
+      : 0;
+  const absenceSince =
+    typeof raw.absenceSince === "number" && Number.isFinite(raw.absenceSince) && raw.absenceSince > 0
+      ? raw.absenceSince
+      : null;
+  return { account, phase, lastOkAt, absenceSince };
+}
+
+function isAwaitingCase(value: unknown): value is AwaitingCase {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.vuln === "string" &&
+    typeof value.title === "string" &&
+    typeof value.status === "string" &&
+    typeof value.waitedSince === "string"
+  );
+}
+
+function isNewMessageCase(value: unknown): value is NewMessageCase {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.vuln === "string" &&
+    typeof value.extId === "string" &&
+    typeof value.title === "string" &&
+    typeof value.status === "string" &&
+    typeof value.createdOn === "string"
+  );
+}
+
+function isBoardReport(value: unknown): value is BoardReport {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.vuln === "string" &&
+    typeof value.extId === "string" &&
+    typeof value.title === "string" &&
+    typeof value.status === "string" &&
+    typeof value.severity === "string" &&
+    typeof value.impact === "string" &&
+    typeof value.bounty === "string" &&
+    typeof value.createdOn === "string" &&
+    typeof value.lastActivityOn === "string" &&
+    typeof value.cve === "string"
+  );
+}
+
+/* ---------------- auth state and storage ordering ---------------- */
+
+class PortalAuthError extends Error {
+  constructor(
+    public readonly auth: AuthSnapshot | null,
+    message = "auth_required"
+  ) {
+    super(message);
+    this.name = "PortalAuthError";
+  }
+}
+
+const authSession = new AuthSession();
+let authLoaded = false;
+let authLoadPromise: Promise<void> | null = null;
+let cacheGeneration = 0;
+let storageQueue: Promise<void> = Promise.resolve();
+
+function enqueueStorage(work: () => Promise<void>): Promise<void> {
+  storageQueue = storageQueue.then(work).catch(() => undefined);
+  return storageQueue;
+}
+
+async function ensureAuthLoaded(): Promise<void> {
+  if (authLoaded) return;
+  if (!authLoadPromise) {
+    authLoadPromise = (async () => {
+      try {
+        const stored = (await chrome.storage.session.get(AUTH_STATE_KEY))[AUTH_STATE_KEY];
+        authSession.hydrate(readPersistedAuth(stored));
+      } catch {
+        // storage unavailable — start cold
+      }
+      authLoaded = true;
+    })();
+  }
+  await authLoadPromise;
+}
+
+async function persistAuthState(): Promise<void> {
+  const state = authSession.persisted();
+  await enqueueStorage(async () => {
+    await chrome.storage.session.set({ [AUTH_STATE_KEY]: state });
+  });
+}
+
+async function broadcastAuthState(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({ url: MSRC_URLS });
+    for (const tab of tabs) {
+      if (tab.id === undefined) continue;
+      chrome.tabs.sendMessage(tab.id, { type: "authStateChanged" }).catch(() => undefined);
+    }
+  } catch {
+    // best effort
+  }
+  try {
+    void chrome.runtime.sendMessage({ type: "authStateChanged" }).catch(() => undefined);
+  } catch {
+    // no extension page is open
+  }
+}
+
+async function scheduleLogoutCheck(force = false): Promise<void> {
+  if (authSession.absenceSince === null) return;
+  const due = authSession.absenceSince + LOGOUT_CONFIRM_MS + 500;
+  const when = force ? Date.now() + 10_000 : Math.max(due, Date.now() + 1_000);
+  try {
+    chrome.alarms.create(LOGOUT_ALARM, { when });
+  } catch {
+    // alarms unavailable — the next auth heartbeat re-checks
+  }
+}
+
+async function clearAccountData(): Promise<void> {
+  cacheGeneration++;
+  resetAwaitingMemory();
+  await enqueueStorage(async () => {
+    await chrome.storage.session.remove([
+      AWAITING_CACHE_KEY,
+      NEW_MESSAGES_CACHE_KEY,
+      BOARD_CACHE_KEY,
+      NOTIFICATION_CACHE_KEY,
+    ]);
+  });
+  try {
+    await chrome.action.setBadgeText({ text: "" });
+    await chrome.action.setTitle({ title: "MSRC Helper — sign in to the MSRC portal" });
+  } catch {
+    // action API unavailable in this context
+  }
+}
+
+async function applyAuthDecision(decision: AuthDecision): Promise<void> {
+  if (decision.clearData) await clearAccountData();
+  if (decision.changed) {
+    await persistAuthState();
+    void broadcastAuthState();
+    if (decision.becameReady) void pollNotifications();
+  }
+  if (decision.scheduleLogoutCheck) await scheduleLogoutCheck();
+}
+
+async function observeAuthSnapshot(raw: unknown): Promise<AuthSnapshot | null> {
+  const snapshot = normalizeAuthSnapshot(raw);
+  if (!snapshot) return null;
+  await ensureAuthLoaded();
+  const decision = authSession.observeAuth(snapshot);
+  await applyAuthDecision(decision);
+  return snapshot;
+}
+
+async function observePortalSignal(raw: unknown): Promise<AuthDecision | null> {
+  if (!isRecord(raw)) return null;
+  await ensureAuthLoaded();
+  const hasMsalKeys = raw.hasMsalKeys === true;
+  const everHadMsal = raw.everHadMsal === true;
+  const decision = authSession.observePortalSignal({
+    hasMsalKeys,
+    everHadMsal,
+    auth: normalizeAuthSnapshot(raw.auth),
+  } satisfies PortalSignal);
+  await applyAuthDecision(decision);
+  if (authSession.logoutDue()) await confirmLogoutIfDue();
+  return decision;
+}
+
+/* ---------------- portal evidence ---------------- */
+
+async function requestTabAuth(tabId: number): Promise<PortalAuthSignal | null> {
+  try {
+    const reply: unknown = await chrome.tabs.sendMessage(tabId, { type: "getPortalAuth" });
+    if (!isRecord(reply)) return null;
+    return {
+      hasMsalKeys: reply.hasMsalKeys === true,
+      everHadMsal: reply.everHadMsal === true,
+      auth: normalizeAuthSnapshot(reply.auth),
+    };
+  } catch {
+    return null; // orphaned content script or a tab that cannot answer
+  }
+}
+
+async function collectPortalEvidence(): Promise<PortalEvidence> {
+  let tabs: chrome.tabs.Tab[] = [];
+  try {
+    tabs = await chrome.tabs.query({ url: MSRC_URLS });
+  } catch {
+    return { total: 0, answered: 0, anyKeys: false, freshToken: false, auth: null };
+  }
+  const tabIds = tabs.map((tab) => tab.id).filter((id): id is number => id !== undefined);
+  let answered = 0;
+  let anyKeys = false;
+  let freshToken = false;
+  let bestAuth: AuthSnapshot | null = null;
+  for (const tabId of tabIds) {
+    const signal = await requestTabAuth(tabId);
+    if (!signal) continue;
+    answered++;
+    if (signal.hasMsalKeys) anyKeys = true;
+    const auth = signal.auth;
+    if (!auth) continue;
+    // Only a live token is evidence of a session. A captured expired or
+    // rejected token is evidence of the opposite, even if MSAL keys remain.
+    if (auth.state === "ok") freshToken = true;
+    if (!bestAuth || auth.capturedAt > bestAuth.capturedAt) bestAuth = auth;
+  }
+  return { total: tabIds.length, answered, anyKeys, freshToken, auth: bestAuth };
+}
+
+async function confirmLogoutIfDue(): Promise<void> {
+  await ensureAuthLoaded();
+  const absenceSince = authSession.absenceSince;
+  if (absenceSince === null) return;
+  if (!authSession.logoutDue()) {
+    await scheduleLogoutCheck();
+    return;
+  }
+
+  const evidence = await collectPortalEvidence();
+  if (evidence.total > 0 && evidence.answered < evidence.total) {
+    // A portal tab exists but its content script did not answer (often an
+    // orphan right after an extension reload). Missing evidence is not proof
+    // of logout; check again later instead of wiping the cache.
+    await scheduleLogoutCheck(true);
+    return;
+  }
+
+  // MSAL keys alone are not a session. They can be stale from a logged-out
+  // browser or a renewal that has not issued a token yet. Only an absent
+  // token (not an expired/rejected one) leaves room for renewal and cancels
+  // the confirmation window.
+  const renewalPossible =
+    evidence.answered > 0 &&
+    evidence.anyKeys &&
+    (evidence.auth === null || evidence.auth.state === "missing");
+  if (evidence.freshToken || evidence.auth?.state === "ok" || renewalPossible) {
+    const decision = authSession.observePortalSignal({
+      hasMsalKeys: evidence.anyKeys || evidence.auth?.state === "ok",
+      everHadMsal: evidence.anyKeys || evidence.auth?.state === "ok",
+      auth: evidence.auth,
     });
-    if (!resp.ok) continue; // one dead batch must not kill the board
-    const raw: unknown = await resp.json();
-    const items =
-      raw && typeof raw === "object" && "data" in raw && raw.data &&
-      typeof raw.data === "object" && "vulnerabilityReports" in raw.data &&
-      raw.data.vulnerabilityReports &&
-      typeof raw.data.vulnerabilityReports === "object" &&
-      "items" in raw.data.vulnerabilityReports &&
-      Array.isArray(raw.data.vulnerabilityReports.items)
-        ? raw.data.vulnerabilityReports.items
-        : [];
-    for (const item of items) {
-      if (!item || typeof item !== "object") continue;
-      if (!("reportNumber" in item) || typeof item.reportNumber !== "string") continue;
-      const str = (name: string): string => {
-        if (!(name in item)) return "";
-        const v = item[name];
-        if (typeof v === "string") return v;
-        if (typeof v === "number" || typeof v === "boolean") return String(v);
-        return "";
-      };
-      out.push({
-        vuln: item.reportNumber,
-        extId: str("externalId"),
-        title: str("title"),
-        status: str("status"),
-        severity: str("severity"),
-        impact: str("securityImpact"),
-        bounty: str("bounty"),
-        createdOn: str("createdOn"),
-        lastActivityOn: str("lastActivityOn"),
-        cve: "",
+    authSession.cancelAbsence();
+    await applyAuthDecision(decision);
+    await persistAuthState();
+    return;
+  }
+
+  const decision = authSession.confirmLogout();
+  await applyAuthDecision(decision);
+}
+
+/* ---------------- portal API access (page-origin proxy) ---------------- */
+
+// Every API call goes through a portal tab: its isolated-world script relays
+// to the MAIN-world proxy, whose XHR carries the page origin and the portal's
+// own current token. The requesting tab is tried first; after an extension
+// reload other tabs may still host orphaned content scripts with dead ports.
+let proxyTabId: number | undefined;
+let apiRateLimitedUntil = 0;
+
+function isAuthFailure(reply: ApiReply<unknown> | undefined): boolean {
+  if (!reply) return false;
+  if (reply.status === 401) return true;
+  return reply.error === "auth_required" || reply.error === "no token";
+}
+
+async function portalApiGet<T>(url: string, attempts = 3, body?: string): Promise<T> {
+  await ensureAuthLoaded();
+  if (Date.now() < apiRateLimitedUntil) {
+    throw new Error("MSRC API rate limited; retrying later");
+  }
+  const tabs = await chrome.tabs.query({ url: MSRC_URLS });
+  if (tabs.length === 0) throw new PortalAuthError(null, "no portal tab");
+
+  const ordered = tabs
+    .filter((tab) => tab.id !== undefined && tab.id === proxyTabId)
+    .concat(tabs.filter((tab) => tab.id !== proxyTabId));
+
+  let lastError: unknown = null;
+  let authError: PortalAuthError | null = null;
+  let rateLimited = false;
+  for (const tab of ordered) {
+    if (tab.id === undefined) continue;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) {
+        const { promise: backoff, resolve: wake } = Promise.withResolvers<void>();
+        setTimeout(wake, 400 * attempt);
+        await backoff;
+      }
+      try {
+        const reply = (await chrome.tabs.sendMessage(tab.id, {
+          type: "apiGet",
+          url,
+          body,
+        })) as ApiReply<T> | undefined;
+        if (reply?.auth) await observeAuthSnapshot(reply.auth);
+        if (isAuthFailure(reply)) {
+          authError = new PortalAuthError(
+            normalizeAuthSnapshot(reply?.auth),
+            reply?.error || "auth_required"
+          );
+          break; // try another portal tab, never the same stale token
+        }
+        if (reply?.status === 429) {
+          apiRateLimitedUntil = Date.now() + 60_000;
+          lastError = new Error("MSRC API rate limited (HTTP 429)");
+          rateLimited = true;
+          break;
+        }
+        if (reply?.error) {
+          throw new Error(reply.status ? `${reply.error} (HTTP ${reply.status})` : reply.error);
+        }
+        if (!reply || reply.status !== 200) throw new Error(`api ${reply?.status}`);
+        return reply.body as T;
+      } catch (e) {
+        if (e instanceof PortalAuthError) {
+          authError = e;
+          break;
+        }
+        lastError = e;
+      }
+    }
+    if (rateLimited) break;
+  }
+  if (rateLimited) throw new Error("MSRC API rate limited (HTTP 429)");
+  if (authError) throw authError;
+  throw new Error(`no portal tab answered: ${String(lastError)}`);
+}
+
+async function pagedMessages(filter: string): Promise<PortalMessage[]> {
+  const all: PortalMessage[] = [];
+  for (let skip = 0; skip < 500; skip += PAGE) {
+    const url =
+      `${MESSAGE_API}?$orderBy=createdOn%20desc` +
+      `&$filter=${encodeURIComponent(filter)}&$top=${PAGE}&$skip=${skip}`;
+    const body = await portalApiGet<unknown>(url);
+    if (!isRecord(body) || !Array.isArray(body.value)) {
+      throw new Error("message response malformed");
+    }
+    const page: PortalMessage[] = [];
+    for (const item of body.value) {
+      if (
+        !isRecord(item) ||
+        typeof item.reportNumber !== "string" ||
+        typeof item.senderName !== "string" ||
+        typeof item.createdOn !== "string" ||
+        (item.body !== undefined && item.body !== null && typeof item.body !== "string")
+      ) {
+        throw new Error("message item malformed");
+      }
+      page.push({
+        reportNumber: item.reportNumber,
+        senderName: item.senderName,
+        createdOn: item.createdOn,
+        body: typeof item.body === "string" ? item.body : undefined,
       });
     }
+    all.push(...page);
+    if (page.length < PAGE) break;
   }
-  out.sort((a, b) => Date.parse(b.createdOn) - Date.parse(a.createdOn));
-  try {
-    await loadAwaitingFromStorage();
-    for (const r of out) r.cve = awaiting.cves[r.vuln] || "";
-  } catch {
-    // CVEs are cosmetic here
+  return all;
+}
+
+async function fetchReports(
+  ids: string[],
+  fields = REPORT_FIELDS,
+  attempts = 1
+): Promise<PortalReport[]> {
+  const out: PortalReport[] = [];
+  for (let i = 0; i < ids.length; i += GQL_BATCH) {
+    const batch = ids.slice(i, i + GQL_BATCH);
+    const alternatives = batch.map((id) => `{ reportNumber: { eq: "${id}" } }`).join(",");
+    const query =
+      `query { vulnerabilityReports(where: { or: [${alternatives}] }, take: ${batch.length})` +
+      ` { items { ${fields} } } }`;
+    const resp = await portalApiGet<unknown>(GRAPHQL_API, attempts, JSON.stringify({ query }));
+    if (!isRecord(resp)) throw new Error("graphql response malformed");
+    if (Array.isArray(resp.errors) && resp.errors.length > 0) {
+      const first = resp.errors[0];
+      const message =
+        isRecord(first) && typeof first.message === "string" ? first.message : "graphql error";
+      throw new Error(message);
+    }
+    const data = resp.data;
+    const reports = isRecord(data) ? data.vulnerabilityReports : undefined;
+    const items = isRecord(reports) ? reports.items : undefined;
+    if (!Array.isArray(items)) throw new Error("graphql response malformed");
+    for (const item of items) {
+      if (!isRecord(item) || typeof item.reportNumber !== "string") {
+        throw new Error("graphql item malformed");
+      }
+      out.push({
+        reportNumber: item.reportNumber,
+        title: typeof item.title === "string" ? item.title : undefined,
+        status: typeof item.status === "string" ? item.status : undefined,
+        externalId: typeof item.externalId === "string" ? item.externalId : undefined,
+        ticketNumber: typeof item.ticketNumber === "string" ? item.ticketNumber : undefined,
+        securityImpact: typeof item.securityImpact === "string" ? item.securityImpact : undefined,
+        severity: typeof item.severity === "string" ? item.severity : undefined,
+        bounty: typeof item.bounty === "string" ? item.bounty : undefined,
+        createdOn: typeof item.createdOn === "string" ? item.createdOn : undefined,
+        lastActivityOn: typeof item.lastActivityOn === "string" ? item.lastActivityOn : undefined,
+      });
+    }
   }
   return out;
 }
 
-async function pollNotifications(): Promise<void> {
-  let token: string | null = null;
+/* ---------------- awaiting computation and cache ---------------- */
+
+const awaiting = {
+  cases: [] as AwaitingCase[],
+  cves: {} as Record<string, string>,
+  cvesComputed: false,
+  fetchedAt: 0,
+  newestKey: "",
+  account: null as string | null,
+  inflight: null as Promise<AwaitingResponse> | null,
+  loaded: false,
+};
+
+function resetAwaitingMemory(): void {
+  awaiting.cases = [];
+  awaiting.cves = {};
+  awaiting.cvesComputed = false;
+  awaiting.fetchedAt = 0;
+  awaiting.newestKey = "";
+  awaiting.account = null;
+  awaiting.loaded = true;
+}
+
+async function loadAwaitingFromStorage(): Promise<void> {
+  await ensureAuthLoaded();
+  if (awaiting.loaded) return;
+  awaiting.loaded = true;
+  const generation = cacheGeneration;
   try {
-    token = await mintAccessToken();
-  } catch {
-    token = null;
-  }
-  if (!token) return; // no valid session — leave the badge as-is
-  try {
-    const url =
-      `${NOTIFICATION_API}?$filter=${encodeURIComponent("read eq false")}&$count=true&$top=1`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-    });
-    if (!resp.ok) return;
-    const raw: unknown = await resp.json();
-    const count =
-      raw && typeof raw === "object" && "@odata.count" in raw && typeof raw["@odata.count"] === "number"
-        ? raw["@odata.count"]
+    await storageQueue;
+    const stored = (await chrome.storage.session.get(AWAITING_CACHE_KEY))[AWAITING_CACHE_KEY];
+    if (!isRecord(stored)) return;
+    const account = typeof stored.account === "string" && stored.account ? stored.account : null;
+    const fetchedAt =
+      typeof stored.fetchedAt === "number" && Number.isFinite(stored.fetchedAt)
+        ? stored.fetchedAt
         : 0;
-    await chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#a4262c" });
+    if (fetchedAt <= 0) return;
+    if (authSession.account === null || account === null || account !== authSession.account) {
+      // An orphaned or cross-account cache is never attached to an unknown
+      // identity. Remove it rather than let it become a fallback later.
+      await enqueueStorage(async () => {
+        await chrome.storage.session.remove(AWAITING_CACHE_KEY);
+      });
+      return;
+    }
+    if (!Array.isArray(stored.cases)) return;
+    const cases = stored.cases.filter(isAwaitingCase);
+    if (cases.length !== stored.cases.length) return;
+    const cves: Record<string, string> = {};
+    if (isRecord(stored.cves)) {
+      for (const [key, value] of Object.entries(stored.cves)) {
+        if (typeof value === "string") cves[key] = value;
+      }
+    }
+    if (generation !== cacheGeneration) return; // cleared while reading
+    awaiting.cases = cases;
+    awaiting.cves = cves;
+    awaiting.cvesComputed = true;
+    awaiting.fetchedAt = fetchedAt;
+    awaiting.newestKey = typeof stored.newestKey === "string" ? stored.newestKey : "";
+    awaiting.account = account;
   } catch {
-    // network hiccup — the next alarm retries
+    // storage unavailable — start cold
   }
 }
 
+function saveAwaitingToStorage(): void {
+  const account = authSession.account;
+  if (account === null || awaiting.fetchedAt <= 0 || !awaiting.cvesComputed) return;
+  const generation = cacheGeneration;
+  const payload: AwaitingCache = {
+    account,
+    cases: awaiting.cases,
+    cves: awaiting.cves,
+    fetchedAt: awaiting.fetchedAt,
+    newestKey: awaiting.newestKey,
+  };
+  void enqueueStorage(async () => {
+    if (generation !== cacheGeneration || authSession.account !== account) return;
+    await chrome.storage.session.set({ [AWAITING_CACHE_KEY]: payload });
+  });
+}
+
+async function newestMessageKey(): Promise<string> {
+  const url =
+    `${MESSAGE_API}?$orderBy=createdOn%20desc` +
+    `&$filter=${encodeURIComponent("conversationId eq null")}&$top=1`;
+  const body = await portalApiGet<unknown>(url);
+  if (!isRecord(body) || !Array.isArray(body.value)) {
+    throw new Error("message fingerprint malformed");
+  }
+  const first = body.value[0];
+  if (first === undefined) return "";
+  if (
+    !isRecord(first) ||
+    typeof first.id !== "string" ||
+    typeof first.createdOn !== "string"
+  ) {
+    throw new Error("message fingerprint malformed");
+  }
+  return `${first.id}|${first.createdOn}`;
+}
+
+async function computeAwaiting(): Promise<{
+  cases: AwaitingCase[];
+  cves: Record<string, string>;
+}> {
+  // Step 1: newest messages first, across all reports that have a thread.
+  // The same pages feed per-report ordering and CVE extraction (MSRC delivers
+  // assigned CVE numbers inside ordinary thread messages).
+  const mine = await pagedMessages("conversationId eq null");
+  const lastMine = new Map<string, string>();
+  for (const message of mine) {
+    if (!lastMine.has(message.reportNumber)) {
+      lastMine.set(message.reportNumber, message.createdOn);
+    }
+  }
+  if (lastMine.size === 0) return { cases: [], cves: {} };
+
+  const perReport = new Map<string, string[]>();
+  const reportCount = new Map<string, number>();
+  for (const message of mine) {
+    const found = (message.body || "").match(/CVE-\d{4}-\d{4,7}/gi) || [];
+    if (found.length === 0) continue;
+    const seen = perReport.get(message.reportNumber) || [];
+    for (const raw of found) {
+      const cve = raw.toUpperCase();
+      if (seen.includes(cve)) continue;
+      seen.push(cve);
+      reportCount.set(cve, (reportCount.get(cve) || 0) + 1);
+    }
+    perReport.set(message.reportNumber, seen);
+  }
+  const cves: Record<string, string> = {};
+  for (const [reportNumber, list] of perReport) {
+    const real = list.filter((cve) => (reportCount.get(cve) || 0) <= 3);
+    if (real.length > 0) cves[reportNumber] = real.join(", ");
+  }
+
+  // Step 2: the sender of each report's newest message decides direction.
+  const reportNumbers = Array.from(lastMine.keys());
+  const messages = await inChunks(reportNumbers, (chunk) =>
+    pagedMessages(`conversationId eq null and reportNumber in ('${chunk.join("','")}')`)
+  );
+  const latest = new Map<string, PortalMessage>();
+  for (const message of messages) {
+    if (!latest.has(message.reportNumber)) latest.set(message.reportNumber, message);
+  }
+  const waiting = Array.from(latest.entries())
+    .filter(([, message]) => message.senderName !== "MSRC")
+    .map(([reportNumber]) => reportNumber);
+  if (waiting.length === 0) return { cases: [], cves };
+
+  // Step 3: enrich with title/status for the popup and panel. Cosmetic: the
+  // waiting ids and wait times from steps 1-2 are already complete.
+  try {
+    const reports = await fetchReports(waiting);
+    const byReport = new Map(reports.map((report) => [report.reportNumber, report]));
+    return {
+      cases: waiting.map((reportNumber) => ({
+        vuln: reportNumber,
+        title: byReport.get(reportNumber)?.title || "",
+        status: byReport.get(reportNumber)?.status || "",
+        waitedSince: lastMine.get(reportNumber) || "",
+      })),
+      cves,
+    };
+  } catch (e) {
+    console.warn("MSRC helper: report enrichment unavailable, listing ids only", e);
+    return {
+      cases: waiting.map((reportNumber) => ({
+        vuln: reportNumber,
+        title: "",
+        status: "",
+        waitedSince: lastMine.get(reportNumber) || "",
+      })),
+      cves,
+    };
+  }
+}
+
+async function inChunks<T>(ids: string[], fn: (chunk: string[]) => Promise<T[]>): Promise<T[]> {
+  const out: T[] = [];
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    out.push(...(await fn(ids.slice(i, i + CHUNK))));
+  }
+  return out;
+}
+
+function awaitingFallback(error: unknown): AwaitingResponse {
+  const authError = error instanceof PortalAuthError;
+  const cacheUsable =
+    awaiting.fetchedAt > 0 && authSession.mayServeCache(awaiting.account);
+  return {
+    cases: cacheUsable ? awaiting.cases : [],
+    state: authError ? "auth_required" : "error",
+    error: error instanceof Error ? error.message : String(error),
+    cachedAt: cacheUsable ? awaiting.fetchedAt : 0,
+  };
+}
+
+async function cachedAwaitingResponse(): Promise<AwaitingResponse> {
+  await ensureAuthLoaded();
+  await loadAwaitingFromStorage();
+  const cacheUsable = awaiting.fetchedAt > 0 && authSession.mayServeCache(awaiting.account);
+  const state = authSession.consumerState();
+  if (!cacheUsable) {
+    return { cases: [], state: state === "ready" ? "pending" : state, cachedAt: 0 };
+  }
+  return {
+    cases: awaiting.cases,
+    state,
+    cachedAt: awaiting.fetchedAt,
+    ageMs: Date.now() - awaiting.fetchedAt,
+  };
+}
+
+function getAwaiting(requestingTabId?: number): Promise<AwaitingResponse> {
+  if (awaiting.inflight) return awaiting.inflight;
+  const job = (async (): Promise<AwaitingResponse> => {
+    await ensureAuthLoaded();
+    await loadAwaitingFromStorage();
+    proxyTabId = requestingTabId;
+    const startAccount = authSession.account;
+    let key = "";
+    try {
+      key = await newestMessageKey();
+    } catch (e) {
+      return awaitingFallback(e);
+    }
+
+    // The fingerprint probe is the first auth observation in this job. Take
+    // the account and generation after it, so the first successful login is
+    // not mistaken for a mid-computation account switch.
+    const observedAccount = authSession.account;
+    const generation = cacheGeneration;
+    if (startAccount !== null && observedAccount !== startAccount) {
+      return { cases: [], state: authSession.consumerState(), cachedAt: 0 };
+    }
+
+    if (
+      awaiting.fetchedAt > 0 &&
+      awaiting.account === observedAccount &&
+      awaiting.newestKey === key
+    ) {
+      awaiting.fetchedAt = Date.now();
+      saveAwaitingToStorage();
+      return {
+        cases: awaiting.cases,
+        state: authSession.consumerState(),
+        cachedAt: awaiting.fetchedAt,
+      };
+    }
+
+    try {
+      const result = await computeAwaiting();
+      if (generation !== cacheGeneration || authSession.account !== observedAccount) {
+        return { cases: [], state: authSession.consumerState(), cachedAt: 0 };
+      }
+      awaiting.cases = result.cases;
+      awaiting.cves = result.cves;
+      awaiting.cvesComputed = true;
+      awaiting.fetchedAt = Date.now();
+      awaiting.newestKey = key;
+      awaiting.account = observedAccount;
+      if (awaiting.account !== null) saveAwaitingToStorage();
+      return {
+        cases: result.cases,
+        state: authSession.consumerState(),
+        cachedAt: awaiting.fetchedAt,
+      };
+    } catch (e) {
+      return awaitingFallback(e);
+    }
+  })();
+  awaiting.inflight = job;
+  job.catch(() => undefined).finally(() => {
+    if (awaiting.inflight === job) awaiting.inflight = null;
+  });
+  return job;
+}
+
+/* ---------------- generic data caches ---------------- */
+
+async function readDataCache(key: string): Promise<DataCache | null> {
+  try {
+    await storageQueue;
+    const stored = (await chrome.storage.session.get(key))[key];
+    if (!isRecord(stored)) return null;
+    const account = typeof stored.account === "string" && stored.account ? stored.account : null;
+    const fetchedAt =
+      typeof stored.fetchedAt === "number" && Number.isFinite(stored.fetchedAt)
+        ? stored.fetchedAt
+        : 0;
+    if (fetchedAt <= 0) return null;
+    return { account, fetchedAt, value: stored.value };
+  } catch {
+    return null;
+  }
+}
+
+async function saveDataCache(key: string, value: unknown, account: string): Promise<void> {
+  const generation = cacheGeneration;
+  const payload: DataCache = { account, fetchedAt: Date.now(), value };
+  await enqueueStorage(async () => {
+    if (generation !== cacheGeneration || authSession.account !== account) return;
+    await chrome.storage.session.set({ [key]: payload });
+  });
+}
+
+/* ---------------- new-message list ---------------- */
+
+async function newMessagesFallback(error: unknown): Promise<NewMessagesResponse> {
+  const cached = await readDataCache(NEW_MESSAGES_CACHE_KEY);
+  const raw = cached && Array.isArray(cached.value) ? cached.value : null;
+  const cases = raw ? raw.filter(isNewMessageCase) : [];
+  const usable =
+    !!cached &&
+    raw !== null &&
+    cases.length === raw.length &&
+    authSession.mayServeCache(cached.account);
+  return {
+    cases: usable ? cases : [],
+    state: error instanceof PortalAuthError ? "auth_required" : "error",
+    error: error instanceof Error ? error.message : String(error),
+    cachedAt: usable && cached ? cached.fetchedAt : 0,
+  };
+}
+
+async function loadNewMessages(): Promise<NewMessagesResponse> {
+  await ensureAuthLoaded();
+  const startAccount = authSession.account;
+  try {
+    const messages = await pagedMessages("conversationId eq null");
+    const observedAccount = authSession.account;
+    const generation = cacheGeneration;
+    if (startAccount !== null && observedAccount !== startAccount) {
+      return { cases: [], state: authSession.consumerState(), cachedAt: 0 };
+    }
+
+    const latest = new Map<string, PortalMessage>();
+    for (const message of messages) {
+      if (!latest.has(message.reportNumber)) latest.set(message.reportNumber, message);
+    }
+    const fresh = Array.from(latest.entries())
+      .filter(([, message]) => message.senderName === "MSRC")
+      .sort((a, b) => Date.parse(b[1].createdOn) - Date.parse(a[1].createdOn));
+    const cases: NewMessageCase[] = fresh.map(([reportNumber, message]) => ({
+      vuln: reportNumber,
+      extId: "",
+      title: "",
+      status: "",
+      createdOn: message.createdOn,
+    }));
+
+    if (cases.length > 0) {
+      try {
+        const reports = await fetchReports(
+          cases.map((entry) => entry.vuln),
+          MESSAGE_FIELDS
+        );
+        const byReport = new Map(reports.map((report) => [report.reportNumber, report]));
+        for (const entry of cases) {
+          const report = byReport.get(entry.vuln);
+          if (!report) continue;
+          entry.title = report.title || "";
+          entry.status = report.status || "";
+          entry.extId = report.externalId || "";
+        }
+      } catch {
+        // enrichment is cosmetic — ids and dates are already complete
+      }
+    }
+
+    if (generation !== cacheGeneration || authSession.account !== observedAccount) {
+      return { cases: [], state: authSession.consumerState(), cachedAt: 0 };
+    }
+    if (observedAccount !== null) {
+      void saveDataCache(NEW_MESSAGES_CACHE_KEY, cases, observedAccount);
+    }
+    return { cases, state: authSession.consumerState(), cachedAt: Date.now() };
+  } catch (e) {
+    return newMessagesFallback(e);
+  }
+}
+
+/* ---------------- board ---------------- */
+
+async function boardFallback(error: unknown): Promise<BoardResponse> {
+  const cached = await readDataCache(BOARD_CACHE_KEY);
+  const raw = cached && Array.isArray(cached.value) ? cached.value : null;
+  const reports = raw ? raw.filter(isBoardReport) : [];
+  const usable =
+    !!cached &&
+    raw !== null &&
+    reports.length === raw.length &&
+    authSession.mayServeCache(cached.account);
+  return {
+    reports: usable ? reports : [],
+    state: error instanceof PortalAuthError ? "auth_required" : "error",
+    error: error instanceof Error ? error.message : String(error),
+    cachedAt: usable && cached ? cached.fetchedAt : 0,
+  };
+}
+
+async function loadBoard(): Promise<BoardResponse> {
+  await ensureAuthLoaded();
+  const startAccount = authSession.account;
+  try {
+    const messages = await pagedMessages("conversationId eq null");
+    const observedAccount = authSession.account;
+    const generation = cacheGeneration;
+    if (startAccount !== null && observedAccount !== startAccount) {
+      return { reports: [], state: authSession.consumerState(), cachedAt: 0 };
+    }
+
+    const ids = Array.from(
+      new Set(
+        messages
+          .map((message) => message.reportNumber)
+          .filter((reportNumber): reportNumber is string => !!reportNumber)
+      )
+    );
+    const reports = await fetchReports(ids, BOARD_FIELDS);
+    if (generation !== cacheGeneration || authSession.account !== observedAccount) {
+      return { reports: [], state: authSession.consumerState(), cachedAt: 0 };
+    }
+
+    const out: BoardReport[] = reports.map((report) => ({
+      vuln: report.reportNumber,
+      extId: report.externalId || "",
+      title: report.title || "",
+      status: report.status || "",
+      severity: report.severity || "",
+      impact: report.securityImpact || "",
+      bounty: report.bounty || "",
+      createdOn: report.createdOn || "",
+      lastActivityOn: report.lastActivityOn || "",
+      cve: "",
+    }));
+    out.sort((a, b) => Date.parse(b.createdOn) - Date.parse(a.createdOn));
+
+    await loadAwaitingFromStorage();
+    if (generation !== cacheGeneration || authSession.account !== observedAccount) {
+      return { reports: [], state: authSession.consumerState(), cachedAt: 0 };
+    }
+    const cves = authSession.mayServeCache(awaiting.account) ? awaiting.cves : {};
+    for (const report of out) report.cve = cves[report.vuln] || "";
+
+    if (observedAccount !== null) {
+      void saveDataCache(BOARD_CACHE_KEY, out, observedAccount);
+    }
+    return { reports: out, state: authSession.consumerState(), cachedAt: Date.now() };
+  } catch (e) {
+    return boardFallback(e);
+  }
+}
+
+/* ---------------- notification badge ---------------- */
+
+async function pollNotifications(): Promise<void> {
+  await ensureAuthLoaded();
+  const startAccount = authSession.account;
+  try {
+    const url =
+      `${NOTIFICATION_API}?$filter=${encodeURIComponent("read eq false")}` +
+      `&$count=true&$top=1`;
+    const body = await portalApiGet<unknown>(url, 1);
+    if (!isRecord(body)) throw new Error("notification response malformed");
+    const rawCount = body["@odata.count"];
+    if (typeof rawCount !== "number") throw new Error("notification response malformed");
+    const observedAccount = authSession.account;
+    if (startAccount !== null && observedAccount !== startAccount) {
+      // The count may belong to the previous account; do not badge it.
+      return;
+    }
+    const count = rawCount;
+    if (observedAccount !== null) {
+      void saveDataCache(NOTIFICATION_CACHE_KEY, count, observedAccount);
+    }
+    try {
+      await chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" });
+      await chrome.action.setTitle({
+        title:
+          count > 0
+            ? `MSRC Helper — ${count} unread notification${count === 1 ? "" : "s"}`
+            : "MSRC Helper — no unread notifications",
+      });
+    } catch {
+      // action API unavailable
+    }
+  } catch (e) {
+    const cached = await readDataCache(NOTIFICATION_CACHE_KEY);
+    const cachedCount = cached && typeof cached.value === "number" ? cached.value : null;
+    const usable =
+      !!cached && cachedCount !== null && authSession.mayServeCache(cached.account);
+    const authError = e instanceof PortalAuthError;
+    try {
+      if (usable && cached && cachedCount !== null) {
+        await chrome.action.setBadgeText({ text: cachedCount > 0 ? String(cachedCount) : "" });
+        await chrome.action.setTitle({
+          title: authError
+            ? `MSRC Helper — cached ${cachedCount} unread; sign in to the MSRC portal`
+            : `MSRC Helper — cached ${cachedCount} unread; portal unavailable`,
+        });
+      } else {
+        await chrome.action.setBadgeText({ text: "" });
+        await chrome.action.setTitle({
+          title: authError
+            ? "MSRC Helper — sign in to the MSRC portal"
+            : "MSRC Helper — portal unavailable",
+        });
+      }
+    } catch {
+      // action API unavailable
+    }
+  }
+}
+
+async function retireLegacyCredentials(): Promise<void> {
+  await enqueueStorage(async () => {
+    await chrome.storage.session.remove(LEGACY_SESSION_SNAPSHOT);
+    await chrome.storage.local.remove(LEGACY_PERSISTENT_SNAPSHOT);
+  });
+}
+
 async function startBadgePolling(): Promise<void> {
-  await installOriginRules();
-  chrome.alarms.create(POLL_ALARM, { periodInMinutes: 15 });
+  await retireLegacyCredentials();
+  try {
+    chrome.alarms.create(POLL_ALARM, { periodInMinutes: 15 });
+  } catch {
+    // alarms unavailable — login signals still refresh the badge
+  }
+  await ensureAuthLoaded();
+  if (authSession.absenceSince !== null) await scheduleLogoutCheck();
   void pollNotifications();
 }
 
@@ -915,15 +1142,213 @@ chrome.runtime.onStartup.addListener(() => void startBadgePolling());
 chrome.runtime.onInstalled.addListener(() => void startBadgePolling());
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === POLL_ALARM) void pollNotifications();
+  else if (alarm.name === LOGOUT_ALARM) void confirmLogoutIfDue();
 });
-// also poll once whenever the worker wakes (covers restarts without events)
 void startBadgePolling();
+
+/* ---------------- message router ---------------- */
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  const fromPortalPage = isMsrcSender(sender);
+  const fromOwnExtension = sender.id === chrome.runtime.id;
+
+  void (async () => {
+    switch (msg?.type) {
+      case "authSignal": {
+        if (!fromPortalPage) {
+          sendResponse({ error: "forbidden" });
+          break;
+        }
+        const decision = await observePortalSignal(msg);
+        sendResponse({
+          state: authSession.consumerState(),
+          accountKnown: authSession.account !== null,
+          changed: decision?.changed ?? false,
+        });
+        break;
+      }
+      case "getAwaitingCached": {
+        if (!fromOwnExtension) {
+          sendResponse({ error: "forbidden" });
+          break;
+        }
+        // Refresh the tab's own identity before serving a cache-first paint.
+        // This is what turns an account switch into a cache discard before
+        // any old rows are shown.
+        if (sender.tab?.id !== undefined) {
+          const signal = await requestTabAuth(sender.tab.id);
+          if (signal) {
+            await ensureAuthLoaded();
+            const decision = authSession.observePortalSignal(signal);
+            await applyAuthDecision(decision);
+          }
+        }
+        sendResponse(await cachedAwaitingResponse());
+        break;
+      }
+      case "getAwaiting": {
+        if (!fromOwnExtension) {
+          sendResponse({ error: "forbidden" });
+          break;
+        }
+        try {
+          sendResponse(await getAwaiting(sender.tab?.id));
+        } catch (e) {
+          sendResponse({
+            cases: [],
+            state: e instanceof PortalAuthError ? "auth_required" : "error",
+            error: e instanceof Error ? e.message : String(e),
+            cachedAt: 0,
+          });
+        }
+        break;
+      }
+      case "getReportMeta": {
+        if (!fromOwnExtension) {
+          sendResponse({ error: "forbidden" });
+          break;
+        }
+        try {
+          const ids: string[] = Array.isArray(msg.ids)
+            ? msg.ids.filter((id: unknown): id is string => typeof id === "string")
+            : [];
+          await ensureAuthLoaded();
+          await loadAwaitingFromStorage();
+          // CVE ids come from the thread-message computation, not from
+          // fetchReports. Only join a compute when the portal is usable; on
+          // an auth gap the meta response still answers with the cache.
+          if (authSession.phase === "ready") {
+            if (awaiting.inflight) {
+              try {
+                await awaiting.inflight;
+              } catch {
+                // the awaiting request reports its own failure
+              }
+            } else if (!awaiting.cvesComputed) {
+              try {
+                await getAwaiting(sender.tab?.id);
+              } catch {
+                // never fail the meta response because CVE enrichment failed
+              }
+            }
+          }
+          const startAccount = authSession.account;
+          const reports = await fetchReports(ids);
+          const observedAccount = authSession.account;
+          if (startAccount !== null && observedAccount !== startAccount) {
+            // The first successful fetch may bind the first account; a
+            // later account change during the fetch must not show one
+            // identity's records in another identity's page.
+            sendResponse({
+              records: {},
+              cves: {},
+              state: authSession.consumerState(),
+              error: "account changed",
+            });
+            break;
+          }
+          const records: Record<
+            string,
+            { ext: string; title: string; status: string; ticket: string; impact: string }
+          > = {};
+          for (const report of reports) {
+            records[report.reportNumber] = {
+              ext: report.externalId || "",
+              title: report.title || "",
+              status: report.status || "",
+              ticket: report.ticketNumber || "",
+              impact: report.securityImpact || "",
+            };
+          }
+          sendResponse({
+            records,
+            cves: authSession.mayServeCache(awaiting.account) ? awaiting.cves : {},
+            state: "ready",
+          });
+        } catch (e) {
+          sendResponse({
+            records: {},
+            cves: authSession.mayServeCache(awaiting.account) ? awaiting.cves : {},
+            state: e instanceof PortalAuthError ? "auth_required" : "error",
+            error: e instanceof Error ? e.message : String(e),
+          });
+        }
+        break;
+      }
+      case "getNewMessages": {
+        if (!fromOwnExtension) {
+          sendResponse({ error: "forbidden" });
+          break;
+        }
+        try {
+          sendResponse(await loadNewMessages());
+        } catch (e) {
+          sendResponse({
+            cases: [],
+            state: e instanceof PortalAuthError ? "auth_required" : "error",
+            error: e instanceof Error ? e.message : String(e),
+            cachedAt: 0,
+          });
+        }
+        break;
+      }
+      case "getBoardData": {
+        if (!fromOwnExtension) {
+          sendResponse({ error: "forbidden" });
+          break;
+        }
+        try {
+          sendResponse(await loadBoard());
+        } catch (e) {
+          sendResponse({
+            reports: [],
+            state: e instanceof PortalAuthError ? "auth_required" : "error",
+            error: e instanceof Error ? e.message : String(e),
+            cachedAt: 0,
+          });
+        }
+        break;
+      }
+      case "getAuthState": {
+        if (!fromOwnExtension) {
+          sendResponse({ error: "forbidden" });
+          break;
+        }
+        await ensureAuthLoaded();
+        sendResponse({
+          state: authSession.consumerState(),
+          accountKnown: authSession.account !== null,
+          lastOkAt: authSession.lastOkAt,
+        });
+        break;
+      }
+      case "authStateChanged":
+        sendResponse(undefined);
+        break;
+      default:
+        sendResponse(undefined);
+    }
+  })();
+
+  return true; // keep the channel open for the async sendResponse
+});
+
+// Defense in depth: portal signals may only come from our own content script
+// running on the MSRC portal.
+function isMsrcSender(sender: chrome.runtime.MessageSender): boolean {
+  try {
+    return !!sender.url && new URL(sender.url).origin === MSRC_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+/* ---------------- toolbar ---------------- */
 
 // The toolbar icon cannot both show a popup and receive a double-click.
 // default_popup is unset so onClicked fires. A second click inside the
-// double-click window opens the portal already logged in (the new tab is
-// seeded from the persisted MSAL snapshot). A single click still shows the
-// new-message list.
+// double-click window opens the portal; the portal handles its own sign-in.
+// A single click still shows the new-message list.
 const PORTAL_LIST_URL = MSRC_ORIGIN + "/report/vulnerability";
 const DOUBLE_CLICK_MS = 600;
 let pendingClick = 0;
@@ -941,7 +1366,7 @@ function isPortalList(url: string | undefined): boolean {
 
 async function openPortal(): Promise<void> {
   const tabs = await chrome.tabs.query({ url: MSRC_ORIGIN + "/*" });
-  const existing = tabs.find((t) => t.id !== undefined && isPortalList(t.url));
+  const existing = tabs.find((tab) => tab.id !== undefined && isPortalList(tab.url));
   if (existing?.id !== undefined) {
     await chrome.tabs.update(existing.id, { active: true });
     if (existing.windowId !== undefined) {

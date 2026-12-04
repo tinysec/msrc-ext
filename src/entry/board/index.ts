@@ -1,7 +1,18 @@
 // MSRC Researcher Portal Extension dashboard: every report in one table and
 // one kanban board, filtered by month. Data comes from the service worker's
-// GraphQL fetch (works with no portal tab open); CVE ids join in from the
-// message-derived cache when it exists.
+// GraphQL fetch through a signed-in MSRC portal tab; CVE ids join in from the
+// message-derived cache when it exists. Auth and error states keep last-good
+// rows visible with an explicit notice instead of replacing them with an
+// empty table.
+
+type ConsumerState = "pending" | "ready" | "auth_required" | "error";
+
+interface BoardResponse {
+  reports?: BoardReport[];
+  state?: ConsumerState;
+  error?: string;
+  cachedAt?: number;
+}
 
 interface BoardReport {
   vuln: string;
@@ -36,6 +47,17 @@ const STATUS_ORDER = [
 let reports: BoardReport[] = [];
 let sortKey: keyof BoardReport | null = null;
 let sortAsc = false;
+let lastState: ConsumerState = "pending";
+let lastError = "";
+let lastCachedAt = 0;
+let loading = false;
+
+function normalizeConsumerState(value: unknown): ConsumerState | null {
+  if (value === "pending" || value === "ready" || value === "auth_required" || value === "error") {
+    return value;
+  }
+  return null;
+}
 
 function humanizeEnum(value: string): string {
   if (!value) return "";
@@ -208,11 +230,34 @@ function renderBoard(rows: BoardReport[]): void {
   }
 }
 
+function renderMeta(rowCount: number): void {
+  const meta = document.getElementById("meta") as HTMLElement;
+  const cached =
+    lastCachedAt > 0
+      ? ` Showing cached data from ${new Date(lastCachedAt).toLocaleString()}.`
+      : "";
+  if (lastState === "auth_required") {
+    meta.className = "meta warn";
+    meta.textContent = `Sign in to the MSRC portal.${cached}`;
+    return;
+  }
+  if (lastState === "pending") {
+    meta.className = "meta warn";
+    meta.textContent = `Waiting for the MSRC portal…${cached}`;
+    return;
+  }
+  if (lastState === "error") {
+    meta.className = "meta err";
+    meta.textContent = `MSRC portal unavailable: ${lastError || "unknown error"}.${cached}`;
+    return;
+  }
+  meta.className = "meta";
+  meta.textContent = `${rowCount} of ${reports.length} report(s)`;
+}
+
 function render(): void {
   const rows = filtered();
-  const meta = document.getElementById("meta") as HTMLElement;
-  meta.className = "meta";
-  meta.textContent = `${rows.length} of ${reports.length} report(s)`;
+  renderMeta(rows.length);
   const isTable = (document.getElementById("view-table") as HTMLButtonElement).classList.contains("active");
   (document.getElementById("table-wrap") as HTMLElement).style.display = isTable ? "" : "none";
   (document.getElementById("board-wrap") as HTMLElement).style.display = isTable ? "none" : "";
@@ -222,20 +267,31 @@ function render(): void {
 }
 
 async function load(): Promise<void> {
+  if (loading) return;
+  loading = true;
   const meta = document.getElementById("meta") as HTMLElement;
+  meta.className = "meta";
   meta.textContent = "Loading…";
   try {
-    const resp = (await chrome.runtime.sendMessage({ type: "getBoardData" })) as {
-      reports?: BoardReport[];
-      error?: string;
-    };
-    if (resp?.error) throw new Error(resp.error);
-    reports = resp?.reports || [];
+    const resp = (await chrome.runtime.sendMessage({
+      type: "getBoardData",
+    })) as BoardResponse | undefined;
+    const state = normalizeConsumerState(resp?.state) ?? (resp?.error ? "error" : "ready");
+    lastState = state;
+    lastError = resp?.error || "";
+    lastCachedAt = resp?.cachedAt || 0;
+    if (Array.isArray(resp?.reports)) reports = resp.reports;
+    else if (state === "ready") reports = [];
     rebuildMonthOptions();
     render();
   } catch (e) {
-    meta.className = "err";
-    meta.textContent = String(e);
+    // A transport failure is not an empty result: keep the last-good rows.
+    lastState = "error";
+    lastError = String(e);
+    lastCachedAt = 0;
+    render();
+  } finally {
+    loading = false;
   }
 }
 
@@ -259,6 +315,19 @@ document.addEventListener("DOMContentLoaded", () => {
   (document.getElementById("month") as HTMLSelectElement).addEventListener("change", render);
   (document.getElementById("group") as HTMLSelectElement).addEventListener("change", render);
   (document.getElementById("search") as HTMLInputElement).addEventListener("input", render);
+  const refreshIfStale = (): void => {
+    if (lastState !== "ready") void load();
+  };
+  window.addEventListener("focus", refreshIfStale);
+  window.addEventListener("online", refreshIfStale);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refreshIfStale();
+  });
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (sender.id !== chrome.runtime.id) return false;
+    if (msg?.type === "authStateChanged" && lastState !== "ready") void load();
+    return false;
+  });
   void load();
 });
 

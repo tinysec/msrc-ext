@@ -25,10 +25,6 @@
       "all_frames": false
     }
   ],
-  "permissions": ["storage", "alarms", "declarativeNetRequest"],
-  "host_permissions": [
-    "https://msrc.microsoft.com/*",
-    "https://api.msrc.microsoft.com/*",
-    "https://msrcweb.b2clogin.com/*"
-  ]
+  "permissions": ["storage", "alarms"],
+  "host_permissions": ["https://msrc.microsoft.com/*"]
 }
