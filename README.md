@@ -1,0 +1,52 @@
+# MSRC Researcher Portal Extension
+
+[![build](https://github.com/tinysec/msrc-ext/actions/workflows/ci.yaml/badge.svg)](https://github.com/tinysec/msrc-ext/actions/workflows/ci.yaml)
+[![release](https://img.shields.io/github/v/release/tinysec/msrc-ext?include_prereleases&display_name=tag)](https://github.com/tinysec/msrc-ext/releases)
+
+Chrome extension (MV3) for the [MSRC Researcher Portal](https://msrc.microsoft.com/report/vulnerability). Authentication stays with the portal: the extension follows the token on the portal's own API traffic and never signs in, seeds, or refreshes a session on its own.
+
+## Features
+
+- **Portal-owned sign-in.** The extension does not copy `msal.*` storage, does not store a refresh token, and does not mint an access token. Sign in on the portal; the extension follows the portal's authenticated requests.
+- **Continuous token following.** A page-world proxy reads the `Authorization` header the portal itself sends to `api.msrc.microsoft.com`. A token is used only while its `exp` claim says it is still valid. When the portal renews, the helper follows the new token. If an API read returns 401, exactly the failed token is rejected; a newer token captured meanwhile is kept and used for at most one retry of a safe read (GET, or a GraphQL query). Mutations and arbitrary POSTs are never retried.
+- **Explicit auth states.** The Waiting chip and panel show `Waiting(N)` when data is live, `Waiting(sign in)` when the portal session is missing or its token is expired/rejected, `Waiting(!)` on an API error, and `Waiting(…)` while checking. Cached rows are shown only while a live token proves the same account; a signed-out or expired session withholds them instead of presenting stale data as live.
+- **Unread badge.** A 15-minute alarm polls unread notifications through a signed-in portal tab. The badge is the live count when the portal answers. It shows a cached count only while a live token proves the same account and the portal is merely unavailable; otherwise it clears the count and the title says sign in. It never claims a live count without one.
+- **New-message list.** A single click on the icon lists the cases whose latest thread message came from MSRC — the opposite of the Waiting set — newest first. It is not the portal's notification feed.
+- **Open the portal.** Double-click the icon within 600ms. An existing tab whose path is exactly `/report/vulnerability` is focused. Otherwise a new tab opens at that URL. Sign-in is handled by the portal in that tab. An open case page is not treated as the list.
+- **Waiting(N) on the portal page.** A pivot chip counts cases whose latest thread message is your own. Clicking it renders those cases into the portal grid. Click again to restore the portal's own rows.
+- **List columns.** "Ext ID" and "CVE" are appended at the end of the grid. Header tooltips and cell states reflect pending/sign-in/error instead of silently omitting the columns. Portal-owned columns keep their native widths, visibility, and drag-resize.
+- **Account-scoped caches.** Data caches live in `chrome.storage.session`, bound to the account proven by token claims. A confirmed logout or an observed account switch clears them. An expired/rejected token or a same-account token gap reports sign-in required and withholds cached rows; caches are served only while a live token proves the same account. MSAL keys alone are not treated as authentication.
+- **`/` focuses search.** The portal has no such binding.
+
+## Usage
+
+1. Download `msrc-researcher-portal-extension-v0.1.N.zip` from [Releases](https://github.com/tinysec/msrc-ext/releases), or build locally and use `dist/`.
+2. Unzip it. In Chrome, open `chrome://extensions`, turn on Developer mode, and choose **Load unpacked**. Select the unzipped folder (or `dist/`).
+3. Open the portal and sign in. Keep a portal tab open while you use the helper: its signed-in requests are the token source and the read relay. No portal tab means no live API data, so the helper shows the sign-in state and withholds cached rows.
+4. After an update, click **Reload** on the extension card, then refresh every open portal tab. A content script from the previous build stays alive until the page reloads.
+
+| Action | Result |
+| --- | --- |
+| Single click the icon | New-message cases. Click a case number to open it. |
+| Double-click the icon | Opens `https://msrc.microsoft.com/report/vulnerability`. Sign in there if needed. |
+| Hover the icon | Live unread count, or a sign-in/portal-unavailable title; a cached count only while a live token proves the same account. |
+
+The toolbar title is `Double-click to open the portal`.
+
+## Build
+
+Releases are built on a GitHub-hosted `ubuntu-latest` runner. The version is `v0.1.{run_number}`, where `{run_number}` is `github.run_number`. A push to `master` publishes that zip. Pull requests build only.
+
+```bash
+npm ci
+npm run build
+```
+
+Load `dist/` as an unpacked extension. A local build keeps the version in `manifest.json` (`0.1.0`). The runner rewrites that field before it packs the release zip.
+
+## Privacy
+
+- Requests go only to `api.msrc.microsoft.com`, made from the page origin by the portal tab. The extension has no API host permission, no B2C host permission, and no `declarativeNetRequest` rules. No telemetry.
+- The Bearer token never crosses the DOM event bus and is never written to extension storage. The page-world proxy reads it from the portal's own authenticated traffic and keeps it in memory only.
+- The extension stores no refresh token, seeds no MSAL state, and does not create a session independently of the portal. The portal owns all credentials.
+- Data caches are account-scoped and kept in `chrome.storage.session`. A confirmed logout or an account switch removes them. Message bodies are processed for the Waiting/CVE join and are not stored.
