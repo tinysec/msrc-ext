@@ -4,7 +4,7 @@
   "description": "Extension for the MSRC Researcher Portal.",
   "scripts": {
     "build": "webpack --env mode=production --config webpack.config.js --progress",
-    "test": "node --test test/auth-lifecycle.test.js"
+    "test": "node --test test/auth-lifecycle.test.js test/portal-persistence.test.js"
   },
   "repository": {
     "type": "git",

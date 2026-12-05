@@ -16,14 +16,18 @@ Chrome extension (MV3) for the [MSRC Researcher Portal](https://msrc.microsoft.c
 - **Waiting(N) on the portal page.** A pivot chip counts cases whose latest thread message is your own. Clicking it renders those cases into the portal grid. Click again to restore the portal's own rows.
 - **List columns.** "Ext ID" and "CVE" are appended at the end of the grid. Header tooltips and cell states reflect pending/sign-in/error instead of silently omitting the columns. Portal-owned columns keep their native widths, visibility, and drag-resize.
 - **Account-scoped caches.** Data caches live in `chrome.storage.session`, bound to the account proven by token claims. A confirmed logout or an observed account switch clears them. An expired/rejected token or a same-account token gap reports sign-in required and withholds cached rows; caches are served only while a live token proves the same account. MSAL keys alone are not treated as authentication.
+- **Automatic restart persistence.** After the portal proves a live session, the helper makes the portal's own existing `msal.cache.encryption` cookie persistent with a rolling 30-day expiry. The portal's encrypted `localStorage` cache then survives a browser restart, so the portal performs its own silent refresh-token renewal on the next visit.
+- **Persistence boundaries.** Writes happen only while a live token and the portal's own MSAL storage are present, at most hourly plus a new-token or tab-close write. The cookie value is never stored, logged, or sent through extension messaging. There is no toggle and no saved preference.
+- **Closing tabs and sign-out.** Closing all portal tabs is not a sign-out. A confirmed portal sign-out downgrades the current cookie to session-only and blocks stale tokens; a later manual sign-in is adopted automatically. An account switch discards the previous account's rows but keeps persistence and adopts the new account's current cookie.
 - **`/` focuses search.** The portal has no such binding.
 
 ## Usage
 
 1. Download `msrc-researcher-portal-extension-v0.1.N.zip` from [Releases](https://github.com/tinysec/msrc-ext/releases), or build locally and use `dist/`.
 2. Unzip it. In Chrome, open `chrome://extensions`, turn on Developer mode, and choose **Load unpacked**. Select the unzipped folder (or `dist/`).
-3. Open the portal and sign in. Keep a portal tab open while you use the helper: its signed-in requests are the token source and the read relay. No portal tab means no live API data, so the helper shows the sign-in state and withholds cached rows.
-4. After an update, click **Reload** on the extension card, then refresh every open portal tab. A content script from the previous build stays alive until the page reloads.
+3. Open the portal and sign in once. The helper automatically keeps the portal's encryption cookie persistent while the session is live, so closing every portal tab or restarting the browser does not require another sign-in. The portal still performs its own token renewal and may ask for sign-in when its refresh token expires or is revoked.
+4. Keep a portal tab open while you use the helper: its signed-in requests are the token source and the read relay. No portal tab means no live API data, so the helper shows the sign-in state and withholds cached rows.
+5. After an update, click **Reload** on the extension card, then refresh every open portal tab. A content script from the previous build stays alive until the page reloads.
 
 | Action | Result |
 | --- | --- |
@@ -49,4 +53,7 @@ Load `dist/` as an unpacked extension. A local build keeps the version in `manif
 - Requests go only to `api.msrc.microsoft.com`, made from the page origin by the portal tab. The extension has no API host permission, no B2C host permission, and no `declarativeNetRequest` rules. No telemetry.
 - The Bearer token never crosses the DOM event bus and is never written to extension storage. The page-world proxy reads it from the portal's own authenticated traffic and keeps it in memory only.
 - The extension stores no refresh token, seeds no MSAL state, and does not create a session independently of the portal. The portal owns all credentials.
+- Automatic restart persistence extends the lifetime of the portal's existing MSAL encryption cookie. That cookie plus the portal's encrypted `localStorage` is credential-equivalent to the portal's refresh token at rest; MSAL cache encryption reduces persistence but is not treated as an additional security boundary.
+- The cookie lifetime is bounded at 30 days and rolls only while a live token plus portal MSAL storage prove the session. The extension stores no credential material and sends none through extension messaging.
+- A confirmed sign-out downgrades the current cookie to session-only and stops extending it; an account switch adopts the new account's cookie. The portal still owns token refresh, expiry, and revocation, so a restart restores only as far as the portal's own refresh token remains valid.
 - Data caches are account-scoped and kept in `chrome.storage.session`. A confirmed logout or an account switch removes them. Message bodies are processed for the Waiting/CVE join and are not stored.

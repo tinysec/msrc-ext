@@ -134,6 +134,7 @@ export class AuthSession {
   observePortalSignal(signal: PortalSignal): AuthDecision {
     const previousPhase = this.phase;
     const previousAccount = this.account;
+    const absenceBefore = this.absenceSince;
     let clearData = false;
     let becameReady = false;
 
@@ -143,9 +144,35 @@ export class AuthSession {
       becameReady = authDecision.becameReady;
     }
 
-    if (signal.auth?.state === "ok") {
+    // A live token proves a session only while the portal's own MSAL storage
+    // is present, or when this document never saw that storage in the first
+    // place. Once storage has existed and disappeared, an unexpired token can
+    // be a leftover from the signed-out session; it is not proof of a new
+    // login and must not cancel the sign-out confirmation.
+    const staleTokenAfterStorageLoss =
+      signal.auth?.state === "ok" &&
+      !signal.hasMsalKeys &&
+      signal.everHadMsal;
+
+    if (signal.auth?.state === "ok" && !staleTokenAfterStorageLoss) {
       this.absenceSince = null;
-      return this.result(previousPhase !== this.phase || previousAccount !== this.account || clearData, clearData, false, becameReady);
+      return this.result(
+        previousPhase !== this.phase || previousAccount !== this.account || clearData,
+        clearData,
+        false,
+        becameReady
+      );
+    }
+
+    if (staleTokenAfterStorageLoss) {
+      this.phase = "pending";
+      this.absenceSince = absenceBefore ?? this.clock.now();
+      return this.result(
+        previousPhase !== this.phase || previousAccount !== this.account || clearData,
+        clearData,
+        true,
+        false
+      );
     }
 
     // An expired or rejected token is explicit evidence that the portal is
@@ -163,7 +190,12 @@ export class AuthSession {
       if (this.phase === "unknown" || this.phase === "auth_required") {
         this.phase = "pending";
       }
-      return this.result(previousPhase !== this.phase || previousAccount !== this.account || clearData, clearData, false, false);
+      return this.result(
+        previousPhase !== this.phase || previousAccount !== this.account || clearData,
+        clearData,
+        false,
+        false
+      );
     }
 
     if (signal.everHadMsal && this.account !== null && this.phase !== "unknown") {
@@ -175,10 +207,20 @@ export class AuthSession {
           this.phase = "pending";
         }
       }
-      return this.result(previousPhase !== this.phase || previousAccount !== this.account || clearData, clearData, true, false);
+      return this.result(
+        previousPhase !== this.phase || previousAccount !== this.account || clearData,
+        clearData,
+        true,
+        false
+      );
     }
 
-    return this.result(previousPhase !== this.phase || previousAccount !== this.account || clearData, clearData, false, false);
+    return this.result(
+      previousPhase !== this.phase || previousAccount !== this.account || clearData,
+      clearData,
+      false,
+      false
+    );
   }
 
   cancelAbsence(): void {
