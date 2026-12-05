@@ -1,0 +1,252 @@
+// MSRC Helper — MAIN-world API proxy.
+//
+// Runs in the page's own JS world (manifest: "world": "MAIN") so its XHR can
+// carry the portal origin. The extension never stores, seeds, or mints
+// credentials: the portal owns authentication. This proxy follows the
+// Authorization header on the portal's own authenticated requests and reuses
+// that token only while its claims say it is still valid.
+//
+// Protocol: the isolated content script dispatches `msrc-helper-apiget` with
+// { url, nonce, body? }. Without `body` the request is a GET; with a string
+// `body` it becomes a POST with Content-Type: application/json (GraphQL).
+// The Bearer token never rides the event bus. An `msrc-helper-authstatus`
+// request returns only an AuthSnapshot (state/account/expiry), never a token.
+// A new live token also emits the detail-free `msrc-helper-token-captured`
+// event so the content script can refresh persistence immediately.
+//
+// A 401 rejects exactly the token that failed. If a newer token was captured
+// while the request was in flight, that newer token is kept and used for one
+// retry, and only for a safe read (GET, or a GraphQL query operation).
+
+import {
+  AuthSnapshot,
+  Runtime,
+  TOKEN_SKEW_MS,
+  TokenStore,
+  selectLegacyToken,
+  tokenIdentity,
+} from "../../lib/auth";
+import { executeAuthenticatedRead, ExecuteResult } from "../../lib/authorized-read";
+import { isSafeReadRequest } from "../../lib/safe-read";
+import { isRecord } from "../../lib/validate";
+
+const API_ORIGIN = "https://api.msrc.microsoft.com/";
+const TOKEN_WAIT_MS = 8_000;
+const AUTH_RETRY_WAIT_MS = 8_000;
+const XHR_TIMEOUT_MS = 8_000;
+
+const runtime: Runtime = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (handle) => window.clearTimeout(handle),
+};
+
+// The legacy plaintext cache (older portal builds). Keep the capturedAt of
+// an unchanged token: a status probe must not make an old token look fresh
+// and cancel a logout confirmation.
+let legacySeen: { token: string; expiresAt: number; account: string | null; capturedAt: number } | null =
+  null;
+
+function readSessionToken(): { token: string; expiresAt: number; account: string | null; capturedAt: number } | null {
+  const candidates: Array<{ token: string; expiresAt: number; account: string | null; capturedAt: number }> = [];
+  for (let i = 0; i < sessionStorage.length; i++) {
+    const key = sessionStorage.key(i);
+    if (!key || !key.includes("|accesstoken|")) continue;
+    try {
+      const parsed: unknown = JSON.parse(sessionStorage.getItem(key) || "");
+      if (!isRecord(parsed)) continue;
+      const secret = parsed.secret;
+      if (typeof secret !== "string" || !secret) continue;
+      const rawExpiry = parsed.expiresOn;
+      const seconds = typeof rawExpiry === "number" ? rawExpiry : Number(rawExpiry);
+      const identity = tokenIdentity(secret);
+      const expiresAt =
+        Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : identity.expiresAt;
+      candidates.push({ token: secret, expiresAt, account: identity.account, capturedAt: 0 });
+    } catch {
+      // malformed entry — keep scanning
+    }
+  }
+  const best = selectLegacyToken(candidates);
+  if (!best) return null;
+  if (legacySeen?.token === best.token) return legacySeen;
+  legacySeen = { ...best, capturedAt: Date.now() };
+  return legacySeen;
+}
+
+const tokenStore = new TokenStore(runtime, readSessionToken);
+
+function rememberAuthorization(url: string, header: string | null): void {
+  if (!header || !url.startsWith(API_ORIGIN)) return;
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  if (!match) return;
+  const token = match[1];
+  if (token.length < 100) return; // an access token, not a placeholder
+  const identity = tokenIdentity(token);
+  if (identity.expiresAt !== 0 && identity.expiresAt <= Date.now() + TOKEN_SKEW_MS) return;
+  const changed = tokenStore.evidence()?.token !== token;
+  tokenStore.remember(token, identity.expiresAt, identity.account);
+  if (changed) {
+    try {
+      // Secretless notification only. The token stays in memory; the
+      // content script just gets a chance to apply persistence immediately.
+      window.dispatchEvent(new CustomEvent("msrc-helper-token-captured"));
+    } catch {
+      // instrumentation must never break the page's request
+    }
+  }
+}
+
+// The SPA's requests are the token source. Patch transparently: record the
+// URL in open(), inspect Authorization in setRequestHeader()/fetch(), and
+// always call the native implementation. Our own proxy XHRs are marked so
+// they can never feed a token back.
+const proxyXhrs = new WeakSet<XMLHttpRequest>();
+const xhrUrls = new WeakMap<XMLHttpRequest, string>();
+
+function installTokenCapture(): void {
+  const nativeOpen = XMLHttpRequest.prototype.open;
+  const nativeSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
+
+  XMLHttpRequest.prototype.open = function (
+    this: XMLHttpRequest,
+    method: string,
+    url: string | URL,
+    ...rest: unknown[]
+  ): void {
+    try {
+      xhrUrls.set(this, String(url));
+    } catch {
+      // instrumentation must never break the page's request
+    }
+    Reflect.apply(nativeOpen, this, [method, url, ...rest]);
+  } as typeof XMLHttpRequest.prototype.open;
+
+  XMLHttpRequest.prototype.setRequestHeader = function (
+    this: XMLHttpRequest,
+    name: string,
+    value: string
+  ): void {
+    try {
+      if (!proxyXhrs.has(this) && name.toLowerCase() === "authorization") {
+        rememberAuthorization(xhrUrls.get(this) || "", value);
+      }
+    } catch {
+      // capture is best effort
+    }
+    Reflect.apply(nativeSetRequestHeader, this, [name, value]);
+  } as typeof XMLHttpRequest.prototype.setRequestHeader;
+
+  if (typeof window.fetch === "function") {
+    const nativeFetch = window.fetch;
+    window.fetch = function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> {
+      try {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.startsWith(API_ORIGIN)) {
+          let authorization: string | null = null;
+          if (init?.headers) authorization = new Headers(init.headers).get("authorization");
+          else if (input instanceof Request) authorization = input.headers.get("authorization");
+          rememberAuthorization(url, authorization);
+        }
+      } catch {
+        // instrumentation must never break the page's fetch
+      }
+      return Reflect.apply(nativeFetch, window, [input, init]);
+    } as typeof window.fetch;
+  }
+}
+
+installTokenCapture();
+
+function sendXhr(
+  method: "GET" | "POST",
+  url: string,
+  body: string | undefined,
+  token: string
+): Promise<ExecuteResult> {
+  const { promise, resolve } = Promise.withResolvers<ExecuteResult>();
+  const xhr = new XMLHttpRequest();
+  proxyXhrs.add(xhr);
+  xhr.timeout = XHR_TIMEOUT_MS;
+  try {
+    xhr.open(method, url);
+    if (method === "POST") xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.setRequestHeader("Accept", "application/json");
+  } catch {
+    resolve({ status: 0, error: "xhr" });
+    return promise;
+  }
+  xhr.onload = () => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(xhr.responseText);
+    } catch {
+      resolve({ status: xhr.status, error: "bad json" });
+      return;
+    }
+    resolve({ status: xhr.status, body: parsed });
+  };
+  xhr.onerror = () => resolve({ status: 0, error: "xhr" });
+  xhr.ontimeout = () => resolve({ status: 0, error: "xhr timeout" });
+  try {
+    xhr.send(method === "POST" ? body : undefined);
+  } catch {
+    resolve({ status: 0, error: "xhr" });
+  }
+  return promise;
+}
+
+async function handleApiGet(ev: Event): Promise<void> {
+  const detail: unknown = (ev as CustomEvent).detail;
+  if (!detail || typeof detail !== "object") return;
+  const url = "url" in detail ? detail.url : undefined;
+  const nonce = "nonce" in detail ? detail.nonce : undefined;
+  const rawBody = "body" in detail ? detail.body : undefined;
+  if (typeof url !== "string" || typeof nonce !== "string") return;
+  if (!url.startsWith(API_ORIGIN)) return; // the proxy only talks to the portal API
+  if (rawBody !== undefined && typeof rawBody !== "string") return;
+  const body = typeof rawBody === "string" ? rawBody : undefined;
+
+  const reply = (payload: unknown) =>
+    window.dispatchEvent(
+      new CustomEvent(`msrc-helper-apiget-reply-${nonce}`, { detail: payload })
+    );
+
+  const method = body === undefined ? "GET" : "POST";
+  const outcome = await executeAuthenticatedRead({
+    tokenStore,
+    execute: (token) => sendXhr(method, url, body, token),
+    isSafeRead: isSafeReadRequest(url, body),
+    initialWaitMs: TOKEN_WAIT_MS,
+    retryWaitMs: AUTH_RETRY_WAIT_MS,
+  });
+
+  reply({
+    status: outcome.status || undefined,
+    body: outcome.body,
+    error: outcome.error,
+    auth: outcome.auth,
+    retried: outcome.retried,
+  });
+}
+
+window.addEventListener("msrc-helper-apiget", (ev: Event) => {
+  void handleApiGet(ev);
+});
+
+window.addEventListener("msrc-helper-authstatus", (ev: Event) => {
+  const detail: unknown = (ev as CustomEvent).detail;
+  if (!detail || typeof detail !== "object" || !("nonce" in detail) || typeof detail.nonce !== "string") {
+    return;
+  }
+  const snapshot: AuthSnapshot = tokenStore.snapshot();
+  window.dispatchEvent(
+    new CustomEvent(`msrc-helper-authstatus-reply-${detail.nonce}`, { detail: snapshot })
+  );
+});
