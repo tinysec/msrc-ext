@@ -142,7 +142,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   chrome.runtime.onMessage.addListener((msg, sender) => {
     if (sender.id !== chrome.runtime.id) return false;
-    if (msg?.type === "authStateChanged" && lastState !== "ready") void render();
+    if (msg?.type === "authStateChanged" && lastState !== "ready") {
+      void render();
+    }
     return false;
   });
 });

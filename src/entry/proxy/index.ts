@@ -11,6 +11,8 @@
 // `body` it becomes a POST with Content-Type: application/json (GraphQL).
 // The Bearer token never rides the event bus. An `msrc-helper-authstatus`
 // request returns only an AuthSnapshot (state/account/expiry), never a token.
+// A new live token also emits the detail-free `msrc-helper-token-captured`
+// event so the content script can refresh persistence immediately.
 //
 // A 401 rejects exactly the token that failed. If a newer token was captured
 // while the request was in flight, that newer token is kept and used for one
@@ -82,7 +84,17 @@ function rememberAuthorization(url: string, header: string | null): void {
   if (token.length < 100) return; // an access token, not a placeholder
   const identity = tokenIdentity(token);
   if (identity.expiresAt !== 0 && identity.expiresAt <= Date.now() + TOKEN_SKEW_MS) return;
+  const changed = tokenStore.evidence()?.token !== token;
   tokenStore.remember(token, identity.expiresAt, identity.account);
+  if (changed) {
+    try {
+      // Secretless notification only. The token stays in memory; the
+      // content script just gets a chance to apply persistence immediately.
+      window.dispatchEvent(new CustomEvent("msrc-helper-token-captured"));
+    } catch {
+      // instrumentation must never break the page's request
+    }
+  }
 }
 
 // The SPA's requests are the token source. Patch transparently: record the

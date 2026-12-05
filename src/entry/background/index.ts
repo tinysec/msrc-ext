@@ -12,6 +12,7 @@
 // switch or a confirmed logout clears the caches.
 
 import { AuthSnapshot } from "../../lib/auth";
+import { retireStoredPortalPersistence } from "../../lib/portal-persistence";
 import {
   AuthDecision,
   AuthSession,
@@ -142,9 +143,17 @@ interface PortalAuthSignal {
 interface PortalEvidence {
   total: number;
   answered: number;
-  anyKeys: boolean;
-  freshToken: boolean;
-  auth: AuthSnapshot | null;
+  // A live token is only fresh proof when the portal's own MSAL storage is
+  // still present. A captured token can outlive a portal sign-out.
+  liveAuth: AuthSnapshot | null;
+  // Portal storage present with no token yet: the portal may be renewing.
+  renewalAuth: AuthSnapshot | null;
+  // Portal storage present but the proxy could not answer with a snapshot.
+  keysWithoutAuth: boolean;
+  // Any answering portal tab still has the portal's own MSAL storage. A
+  // token can expire while that storage and its refresh token are intact;
+  // that is not a deliberate sign-out and must not downgrade the cookie.
+  portalStoragePresent: boolean;
 }
 
 interface ApiReply<T> {
@@ -324,7 +333,13 @@ async function clearAccountData(): Promise<void> {
 }
 
 async function applyAuthDecision(decision: AuthDecision): Promise<void> {
-  if (decision.clearData) await clearAccountData();
+  if (decision.clearData) {
+    // Account switches discard the previous account's rows but keep the
+    // device-persistence mechanism in place: the new account's proven cookie
+    // is adopted by the content script. Only a confirmed sign-out downgrades
+    // that cookie, and that is signalled separately after confirmation.
+    await clearAccountData();
+  }
   if (decision.changed) {
     await persistAuthState();
     void broadcastAuthState();
@@ -378,26 +393,65 @@ async function collectPortalEvidence(): Promise<PortalEvidence> {
   try {
     tabs = await chrome.tabs.query({ url: MSRC_URLS });
   } catch {
-    return { total: 0, answered: 0, anyKeys: false, freshToken: false, auth: null };
+    return {
+      total: 0,
+      answered: 0,
+      liveAuth: null,
+      renewalAuth: null,
+      keysWithoutAuth: false,
+      portalStoragePresent: false,
+    };
   }
   const tabIds = tabs.map((tab) => tab.id).filter((id): id is number => id !== undefined);
   let answered = 0;
-  let anyKeys = false;
-  let freshToken = false;
-  let bestAuth: AuthSnapshot | null = null;
+  let liveAuth: AuthSnapshot | null = null;
+  let renewalAuth: AuthSnapshot | null = null;
+  let keysWithoutAuth = false;
+  let portalStoragePresent = false;
   for (const tabId of tabIds) {
     const signal = await requestTabAuth(tabId);
     if (!signal) continue;
     answered++;
-    if (signal.hasMsalKeys) anyKeys = true;
     const auth = signal.auth;
-    if (!auth) continue;
-    // Only a live token is evidence of a session. A captured expired or
-    // rejected token is evidence of the opposite, even if MSAL keys remain.
-    if (auth.state === "ok") freshToken = true;
-    if (!bestAuth || auth.capturedAt > bestAuth.capturedAt) bestAuth = auth;
+    if (!signal.hasMsalKeys) {
+      // A token from a page with no portal MSAL storage is a leftover, not
+      // evidence of a new login.
+      continue;
+    }
+    portalStoragePresent = true;
+    if (!auth) {
+      keysWithoutAuth = true;
+      continue;
+    }
+    if (auth.state === "ok") {
+      if (!liveAuth || auth.capturedAt > liveAuth.capturedAt) liveAuth = auth;
+    } else if (auth.state === "missing") {
+      if (!renewalAuth || auth.capturedAt > renewalAuth.capturedAt) renewalAuth = auth;
+    }
   }
-  return { total: tabIds.length, answered, anyKeys, freshToken, auth: bestAuth };
+  return {
+    total: tabIds.length,
+    answered,
+    liveAuth,
+    renewalAuth,
+    keysWithoutAuth,
+    portalStoragePresent,
+  };
+}
+
+async function notifyPortalLogout(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({ url: MSRC_URLS });
+    for (const tab of tabs) {
+      if (tab.id === undefined) continue;
+      chrome.tabs
+        .sendMessage(tab.id, { type: "portalLogoutConfirmed" })
+        .catch(() => undefined);
+    }
+  } catch {
+    // No live portal page can downgrade its cookie right now. Absence is
+    // never filled in, so a later page cannot restore the session from it.
+  }
 }
 
 async function confirmLogoutIfDue(): Promise<void> {
@@ -410,7 +464,12 @@ async function confirmLogoutIfDue(): Promise<void> {
   }
 
   const evidence = await collectPortalEvidence();
-  if (evidence.total > 0 && evidence.answered < evidence.total) {
+  // Closed portal tabs are not a sign-out. With no page that can answer,
+  // keep the absence pending; the next portal signal re-evaluates it. This
+  // also keeps the persistent cookie untouched when the user simply closes
+  // every portal tab.
+  if (evidence.total === 0) return;
+  if (evidence.answered === 0 || evidence.answered < evidence.total) {
     // A portal tab exists but its content script did not answer (often an
     // orphan right after an extension reload). Missing evidence is not proof
     // of logout; check again later instead of wiping the cache.
@@ -418,21 +477,16 @@ async function confirmLogoutIfDue(): Promise<void> {
     return;
   }
 
-  // MSAL keys alone are not a session. They can be stale from a logged-out
-  // browser or a renewal that has not issued a token yet. Only an absent
-  // token (not an expired/rejected one) leaves room for renewal and cancels
-  // the confirmation window.
-  const renewalPossible =
-    evidence.answered > 0 &&
-    evidence.anyKeys &&
-    (evidence.auth === null || evidence.auth.state === "missing");
-  if (evidence.freshToken || evidence.auth?.state === "ok" || renewalPossible) {
+  // A live token proves the session only while the portal's own MSAL storage
+  // is present. Portal storage with a missing token is a renewal in progress,
+  // which also keeps the session alive. An expired/rejected token or a stale
+  // token whose storage disappeared does not cancel the confirmation.
+  if (evidence.liveAuth || evidence.renewalAuth || evidence.keysWithoutAuth) {
     const decision = authSession.observePortalSignal({
-      hasMsalKeys: evidence.anyKeys || evidence.auth?.state === "ok",
-      everHadMsal: evidence.anyKeys || evidence.auth?.state === "ok",
-      auth: evidence.auth,
+      hasMsalKeys: true,
+      everHadMsal: true,
+      auth: evidence.liveAuth ?? evidence.renewalAuth,
     });
-    authSession.cancelAbsence();
     await applyAuthDecision(decision);
     await persistAuthState();
     return;
@@ -440,6 +494,11 @@ async function confirmLogoutIfDue(): Promise<void> {
 
   const decision = authSession.confirmLogout();
   await applyAuthDecision(decision);
+  // Downgrade the device cookie only when the portal's own storage is gone.
+  // An expired token with intact MSAL storage can still be renewed by the
+  // portal's refresh token; treating that as a sign-out would break the
+  // remember-after-restart promise.
+  if (!evidence.portalStoragePresent) await notifyPortalLogout();
 }
 
 /* ---------------- portal API access (page-origin proxy) ---------------- */
@@ -1122,6 +1181,10 @@ async function pollNotifications(): Promise<void> {
 async function retireLegacyCredentials(): Promise<void> {
   await enqueueStorage(async () => {
     await chrome.storage.session.remove(LEGACY_SESSION_SNAPSHOT);
+    // The old opt-in grant (including a default-off tombstone) has no reader
+    // in this build and must not survive to imply persistence is disabled.
+    // Persistence is automatic and lives only in the portal page.
+    await retireStoredPortalPersistence(chrome.storage.local);
     await chrome.storage.local.remove(LEGACY_PERSISTENT_SNAPSHOT);
   });
 }

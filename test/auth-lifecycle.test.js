@@ -478,7 +478,49 @@ test("returning MSAL keys cancels a pending logout but withholds cache", () => {
   assert.equal(session.mayServeCache("A"), false);
 });
 
-test("a live portal token cancels a pending logout and keeps the cache", () => {
+test("a stale token without portal storage does not cancel a pending logout", () => {
+  const clock = new FakeClock();
+  const session = new AuthSession(clock);
+  session.observeAuth(snapshot("ok", "A"));
+  session.observePortalSignal({
+    hasMsalKeys: false,
+    everHadMsal: true,
+    auth: snapshot("missing", "A"),
+  });
+  const absence = session.absenceSince;
+  assert.notEqual(absence, null);
+
+  const stale = session.observePortalSignal({
+    hasMsalKeys: false,
+    everHadMsal: true,
+    auth: snapshot("ok", "A"),
+  });
+  assert.equal(stale.clearData, false);
+  assert.equal(stale.scheduleLogoutCheck, true);
+  assert.equal(session.phase, "pending");
+  assert.equal(session.absenceSince, absence);
+  assert.equal(session.mayServeCache("A"), false);
+});
+
+test("storage loss with an unexpired token starts logout confirmation", () => {
+  const clock = new FakeClock();
+  const session = new AuthSession(clock);
+  session.observeAuth(snapshot("ok", "A"));
+  assert.equal(session.mayServeCache("A"), true);
+
+  const stale = session.observePortalSignal({
+    hasMsalKeys: false,
+    everHadMsal: true,
+    auth: snapshot("ok", "A"),
+  });
+  assert.equal(stale.clearData, false);
+  assert.equal(stale.scheduleLogoutCheck, true);
+  assert.equal(session.phase, "pending");
+  assert.notEqual(session.absenceSince, null);
+  assert.equal(session.mayServeCache("A"), false);
+});
+
+test("a live token with portal storage cancels a pending logout", () => {
   const clock = new FakeClock();
   const session = new AuthSession(clock);
   session.observeAuth(snapshot("ok", "A"));
@@ -489,7 +531,7 @@ test("a live portal token cancels a pending logout and keeps the cache", () => {
   });
 
   const live = session.observePortalSignal({
-    hasMsalKeys: false,
+    hasMsalKeys: true,
     everHadMsal: true,
     auth: snapshot("ok", "A"),
   });

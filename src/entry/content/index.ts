@@ -3,7 +3,11 @@
 // Authentication belongs to the portal. This script never copies, seeds, or
 // stores MSAL state. It follows the portal tab's own token through the
 // MAIN-world proxy (proxy.js), publishes only a small auth snapshot to the
-// service worker, and relays API reads through the page origin.
+// service worker, and relays API reads through the page origin. It also
+// keeps the portal's own MSAL encryption cookie persistent while a live token
+// and portal storage prove the session, so the portal can restore its
+// encrypted cache and renew natively after a browser restart. The cookie
+// value stays in this script and is never sent or stored.
 //
 // On the report list page it adds a "Waiting(N)" pivot chip styled after the
 // portal's own status pivots, showing the global count of cases whose latest
@@ -16,6 +20,13 @@
 // the appended headers explain the auth state instead of silently vanishing.
 // Last-good rows stay visible for the same account.
 
+import {
+  MSAL_KEY_COOKIE,
+  PersistenceAuthEvidence,
+  decidePersistenceWrite,
+  decideSessionDowngrade,
+  persistenceWriteDue,
+} from "../../lib/portal-persistence";
 import { isRecord } from "../../lib/validate";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
@@ -38,6 +49,112 @@ interface PortalAuthSignal {
   hasMsalKeys: boolean;
   everHadMsal: boolean;
   auth: ProxyAuthSnapshot | null;
+}
+
+// Persistence is automatic and lives only in this page. The cookie value is
+// read from document.cookie for each write and never enters extension storage
+// or a message. `portalLogoutAt` is the one in-memory barrier that makes a
+// confirmed sign-out final for this document: a token captured before it is
+// stale even while its exp claim is still in the future.
+let lastPortalAuth: ProxyAuthSnapshot | null = null;
+let portalLogoutAt = 0;
+let lastProvenAuthAt = 0;
+let lastPersistenceWriteAt = 0;
+let lastPersistedTokenAt = 0;
+
+function persistenceEvidence(auth: ProxyAuthSnapshot | null): PersistenceAuthEvidence | null {
+  return auth === null ? null : { state: auth.state, capturedAt: auth.capturedAt };
+}
+
+function portalSignedInNow(): boolean {
+  try {
+    return msalKeyCount() > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Roll the portal's existing encryption cookie to a bounded 30-day lifetime.
+// A write needs portal MSAL storage plus a live token captured after any
+// confirmed sign-out. The pagehide write may proceed from a previously
+// proven session when the last heartbeat is transiently unavailable, but not
+// over an explicit expired/rejected token and never after a confirmed
+// sign-out.
+function applyPortalPersistence(
+  auth: ProxyAuthSnapshot | null,
+  options: { final?: boolean } = {}
+): void {
+  const now = Date.now();
+  const portalSignedIn = portalSignedInNow();
+  const fresh =
+    auth?.state === "ok" &&
+    portalSignedIn &&
+    auth.capturedAt > portalLogoutAt;
+  if (fresh && auth) lastProvenAuthAt = auth.capturedAt;
+
+  const tokenIsNew = fresh && !!auth && auth.capturedAt !== lastPersistedTokenAt;
+  if (!persistenceWriteDue(lastPersistenceWriteAt, now, options.final === true || tokenIsNew)) {
+    return;
+  }
+
+  let cookieHeader: string;
+  try {
+    cookieHeader = document.cookie;
+  } catch {
+    return;
+  }
+  const write = decidePersistenceWrite(
+    cookieHeader,
+    {
+      portalSignedIn,
+      auth: persistenceEvidence(auth),
+      loggedOutAt: portalLogoutAt,
+      lastProvenAt: lastProvenAuthAt,
+      final: options.final === true,
+    },
+    now
+  );
+  if (!write) return;
+  try {
+    document.cookie = write;
+    lastPersistenceWriteAt = now;
+    if (fresh && auth) lastPersistedTokenAt = auth.capturedAt;
+  } catch {
+    // A blocked write is retried on the next due tick.
+  }
+}
+
+// A confirmed sign-out downgrades the current cookie to session-only and
+// blocks this document from persisting a token that predates the sign-out.
+// The portal owns deletion; absence is never filled in.
+function applyConfirmedPortalLogout(): void {
+  // The confirmation can cross a new sign-in. Portal storage is the winning
+  // evidence: if it is present again, adopt the current session instead of
+  // letting a late message block the new account's cookie.
+  if (portalSignedInNow()) {
+    applyPortalPersistence(lastPortalAuth, { final: true });
+    return;
+  }
+
+  portalLogoutAt = Date.now();
+  lastProvenAuthAt = 0;
+  lastPersistedTokenAt = 0;
+  lastPersistenceWriteAt = 0;
+  lastPortalAuth = null;
+
+  let cookieHeader: string;
+  try {
+    cookieHeader = document.cookie;
+  } catch {
+    return;
+  }
+  const write = decideSessionDowngrade(cookieHeader);
+  if (!write) return;
+  try {
+    document.cookie = write;
+  } catch {
+    // A blocked or missing cookie is already not restorable.
+  }
 }
 
 interface WaitingCase {
@@ -162,20 +279,53 @@ async function readPortalAuthSignal(): Promise<PortalAuthSignal> {
 }
 
 let lastAuthSignalAt = 0;
+let authTickRunning = false;
+let authTickAgain = false;
 
 function startAuthHeartbeat(): void {
   const tick = (force = false): void => {
     if (!extensionAlive()) return;
+    if (authTickRunning) {
+      if (force) authTickAgain = true;
+      return;
+    }
     const now = Date.now();
     if (!force && now - lastAuthSignalAt < 5_000) return;
     lastAuthSignalAt = now;
+    authTickRunning = true;
     void readPortalAuthSignal()
-      .then((signal) => chrome.runtime.sendMessage({ type: "authSignal", ...signal }))
-      .catch(() => undefined);
+      .then(async (signal) => {
+        lastPortalAuth = signal.auth;
+        try {
+          await chrome.runtime.sendMessage({ type: "authSignal", ...signal });
+        } catch {
+          // Persistence is decided from the portal page state below; a
+          // transient worker failure does not revoke or invent it.
+        }
+        applyPortalPersistence(signal.auth);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        authTickRunning = false;
+        if (authTickAgain) {
+          authTickAgain = false;
+          tick(true);
+        }
+      });
   };
   tick();
   window.setInterval(() => tick(), AUTH_HEARTBEAT_MS);
-  window.addEventListener("pagehide", () => tick(true));
+  // The page-world proxy emits this after capturing a new live token. It
+  // carries no credential; it only lets persistence apply right after login
+  // or an account switch instead of waiting for the next heartbeat.
+  window.addEventListener("msrc-helper-token-captured", () => tick(true));
+  window.addEventListener("pagehide", () => {
+    // The tab is closing: the cookie must already be persistent for the
+    // portal's localStorage cache to be decryptable on the next visit. A
+    // transiently missing token does not revoke a session this document
+    // already proved, and a confirmed sign-out is still final.
+    applyPortalPersistence(lastPortalAuth, { final: true });
+  });
   window.addEventListener("focus", () => tick());
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") tick();
@@ -1091,6 +1241,11 @@ function start(): void {
     if (msg?.type === "authStateChanged") {
       metaRetryAfter = 0; // a new auth state deserves a fresh meta request
       listRefresh?.();
+      sendResponse(true);
+      return false;
+    }
+    if (msg?.type === "portalLogoutConfirmed") {
+      applyConfirmedPortalLogout();
       sendResponse(true);
       return false;
     }
