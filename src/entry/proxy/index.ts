@@ -14,9 +14,13 @@
 // A new live token also emits the detail-free `msrc-helper-token-captured`
 // event so the content script can refresh persistence immediately.
 //
-// A 401 rejects exactly the token that failed. If a newer token was captured
-// while the request was in flight, that newer token is kept and used for one
-// retry, and only for a safe read (GET, or a GraphQL query operation).
+// A 401 rejects exactly the token that failed. If a newer token for the same
+// account was captured while the request was in flight, that newer token is
+// kept and used for one retry, and only for a safe read (GET, or a GraphQL
+// query operation). A different account is never retried, and a response
+// that finishes after the proven identity changes is dropped and reported as
+// "account changed". 429/503 Retry-After hints are passed through; transient
+// retries belong to the service worker.
 
 import {
   AuthSnapshot,
@@ -27,13 +31,17 @@ import {
   tokenIdentity,
 } from "../../lib/auth";
 import { executeAuthenticatedRead, ExecuteResult } from "../../lib/authorized-read";
+import {
+  AUTH_RETRY_WAIT_MS,
+  TOKEN_WAIT_MS,
+  parseXhrResponse,
+  responseRetryAfterMs,
+  xhrTimeoutMs,
+} from "../../lib/portal-transport";
 import { isSafeReadRequest } from "../../lib/safe-read";
 import { isRecord } from "../../lib/validate";
 
 const API_ORIGIN = "https://api.msrc.microsoft.com/";
-const TOKEN_WAIT_MS = 8_000;
-const AUTH_RETRY_WAIT_MS = 8_000;
-const XHR_TIMEOUT_MS = 8_000;
 
 const runtime: Runtime = {
   now: () => Date.now(),
@@ -172,7 +180,7 @@ function sendXhr(
   const { promise, resolve } = Promise.withResolvers<ExecuteResult>();
   const xhr = new XMLHttpRequest();
   proxyXhrs.add(xhr);
-  xhr.timeout = XHR_TIMEOUT_MS;
+  xhr.timeout = xhrTimeoutMs(url);
   try {
     xhr.open(method, url);
     if (method === "POST") xhr.setRequestHeader("Content-Type", "application/json");
@@ -183,14 +191,10 @@ function sendXhr(
     return promise;
   }
   xhr.onload = () => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(xhr.responseText);
-    } catch {
-      resolve({ status: xhr.status, error: "bad json" });
-      return;
-    }
-    resolve({ status: xhr.status, body: parsed });
+    const retryAfterMs = responseRetryAfterMs(xhr.status, (name) =>
+      xhr.getResponseHeader(name)
+    );
+    resolve(parseXhrResponse(xhr.status, xhr.responseText, retryAfterMs));
   };
   xhr.onerror = () => resolve({ status: 0, error: "xhr" });
   xhr.ontimeout = () => resolve({ status: 0, error: "xhr timeout" });
@@ -227,13 +231,21 @@ async function handleApiGet(ev: Event): Promise<void> {
     retryWaitMs: AUTH_RETRY_WAIT_MS,
   });
 
-  reply({
+  const payload: Record<string, unknown> = {
     status: outcome.status || undefined,
     body: outcome.body,
     error: outcome.error,
     auth: outcome.auth,
     retried: outcome.retried,
-  });
+  };
+  if (
+    typeof outcome.retryAfterMs === "number" &&
+    Number.isFinite(outcome.retryAfterMs) &&
+    outcome.retryAfterMs > 0
+  ) {
+    payload.retryAfterMs = outcome.retryAfterMs;
+  }
+  reply(payload);
 }
 
 window.addEventListener("msrc-helper-apiget", (ev: Event) => {

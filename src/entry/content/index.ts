@@ -28,12 +28,14 @@ import {
   persistenceWriteDue,
 } from "../../lib/portal-persistence";
 import { isRecord } from "../../lib/validate";
+import { proxyTimeoutMs } from "../../lib/portal-transport";
+import { RetryTimer, isUiAvailable, parseRetryHints } from "../../lib/view-recovery";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
 const PIVOT_CHIP_ID = "msrc-helper-waiting-pivot";
 const AUTH_HEARTBEAT_MS = 30_000;
 const AUTH_STATUS_TIMEOUT_MS = 1_500;
-const API_PROXY_TIMEOUT_MS = 40_000;
+const WAITING_FRESH_MS = 60_000;
 
 type ConsumerState = "pending" | "ready" | "auth_required" | "error";
 
@@ -159,17 +161,18 @@ function applyConfirmedPortalLogout(): void {
 
 interface WaitingCase {
   vuln: string;
-  title: string;
-  status: string;
   waitedSince: string;
 }
 
 interface AwaitingResponse {
   cases?: WaitingCase[];
+  cves?: Record<string, string>;
   state?: ConsumerState;
   error?: string;
   cachedAt?: number;
   ageMs?: number;
+  retryAfterMs?: number;
+  retryable?: boolean;
 }
 
 interface ReportMeta {
@@ -185,13 +188,14 @@ interface MetaResponse {
   cves?: Record<string, string>;
   state?: ConsumerState;
   error?: string;
+  retryAfterMs?: number;
+  retryable?: boolean;
 }
 
 interface MetaResult {
   records: Record<string, ReportMeta>;
   cves: Record<string, string>;
   state: ConsumerState;
-  error?: string;
 }
 
 function normalizeConsumerState(value: unknown): ConsumerState | null {
@@ -404,78 +408,84 @@ const CHIP_OWNER = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 // "last requested set" would re-fetch on every alternation and block a
 // render that already has all the data it needs.
 const META_TTL_MS = 60_000;
-const META_RETRY_MS = 15_000;
-let metaFetchedAt = 0;
-let metaRetryAfter = 0;
-let metaRequestKey = "";
-let metaRequest: Promise<MetaResult> | null = null;
+let contentEpoch = 0;
 let metaLastState: ConsumerState = "pending";
-let metaVersion = 0;
+let metaLoading = false;
+let metaChangedWhileLoading = false;
+let metaBlocked = false;
+let waitingBlocked = false;
 let cveCache: Record<string, string> = {};
 let metaCache: Record<string, ReportMeta> = {};
+const metaCheckedAt = new Map<string, number>();
+const gridIds = new Set<string>();
+const metaRetry = new RetryTimer({ onRetry: () => void refreshMetadata() });
+const waitingRetry = new RetryTimer({ onRetry: () => void syncPivotChip(true) });
 
-function metaSnapshot(state: ConsumerState = metaLastState, error?: string): MetaResult {
-  return { records: metaCache, cves: cveCache, state, ...(error ? { error } : {}) };
+function metaSnapshot(): MetaResult {
+  return { records: metaCache, cves: cveCache, state: metaLastState };
 }
 
-async function ensureMeta(ids: string[]): Promise<MetaResult> {
-  if (!extensionAlive()) return metaSnapshot("error", "extension reloaded");
-  const key = ids.slice().sort().join(",");
-  const now = Date.now();
-  const missing = ids.filter((id) => metaCache[id] === undefined);
+function paintMetadata(): void {
+  const snapshot = metaSnapshot();
+  renderExternalColumns(snapshot);
+  if (!waitingState.active) return;
+  const layer = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
+  if (layer) fillWaitingLayer(layer, waitingState.cases, snapshot);
+}
 
-  if (metaRequest) {
-    // Only a request for the very same id set can answer this caller.
-    // Sharing an unrelated request would return records that do not cover
-    // these ids and make the caller wait for a fetch it cannot use.
-    if (metaRequestKey === key) return metaRequest;
-    return metaSnapshot();
+// Take one snapshot of the current grid and overlay. While a slow request is
+// running, only the latest view matters; never queue a job per DOM mutation.
+async function refreshMetadata(): Promise<void> {
+  if (!extensionAlive() || metaBlocked || metaRetry.isPending()) return;
+  if (metaLoading) {
+    metaChangedWhileLoading = true;
+    return;
   }
-  if (now < metaRetryAfter) return metaSnapshot();
-  if (missing.length === 0 && now - metaFetchedAt < META_TTL_MS) return metaSnapshot();
+  // A newly opened background tab should join the foreground tab's request.
+  // Only subsequent refreshes and retries wait for the tab to be visible.
+  if (!navigator.onLine || (metaLastState !== "pending" && !isUiAvailable())) return;
+  const ids = new Set(gridIds);
+  if (waitingState.active) {
+    for (const entry of waitingState.cases) ids.add(entry.vuln);
+  }
+  const cutoff = Date.now() - META_TTL_MS;
+  for (const id of ids) {
+    if ((metaCheckedAt.get(id) ?? 0) > cutoff) ids.delete(id);
+  }
+  if (!ids.size) return;
 
-  // Fetch only what is absent from the cache unless the TTL says a refresh
-  // of the whole set is due. This keeps alternating native/waiting id sets
-  // from re-requesting reports that are already on screen.
-  const requestIds = missing.length > 0 && metaFetchedAt > 0 ? missing : ids;
-  const request = (async (): Promise<MetaResult> => {
-    try {
-      const resp = (await chrome.runtime.sendMessage({
-        type: "getReportMeta",
-        ids: requestIds,
-      })) as MetaResponse | undefined;
-      const state = normalizeConsumerState(resp?.state) ?? (resp?.error ? "error" : "ready");
-      metaLastState = state;
-      const records = resp?.records || {};
-      const cves = resp?.cves || {};
-      if (Object.keys(cves).length > 0) {
-        cveCache = { ...cveCache, ...cves };
-        metaVersion++;
-      }
-      if (Object.keys(records).length > 0) {
-        metaFetchedAt = Date.now();
-        metaRetryAfter = 0;
-        // Merge: a response covers only the ids in this request, and a
-        // failed later response must not blank values already on the grid.
-        metaCache = { ...metaCache, ...records };
-        metaVersion++;
-      } else {
-        metaRetryAfter = Date.now() + META_RETRY_MS;
-      }
-      return { records: metaCache, cves: cveCache, state, error: resp?.error };
-    } catch (e) {
-      // Transport failure (worker starting, severed port): keep the last
-      // good cache and retry after a short backoff.
-      metaRetryAfter = Date.now() + META_RETRY_MS;
-      metaLastState = "error";
-      return metaSnapshot("error", String(e));
-    } finally {
-      metaRequest = null;
+  const epoch = contentEpoch;
+  metaLoading = true;
+  metaChangedWhileLoading = false;
+  let response: MetaResponse;
+  try {
+    response = await chrome.runtime.sendMessage({ type: "getReportMeta", ids: [...ids] });
+    if (!response) throw new Error("empty metadata response");
+  } catch (error) {
+    response = { state: "error", error: String(error) };
+  }
+  if (epoch !== contentEpoch || !extensionAlive()) return;
+  metaLoading = false;
+  metaLastState = normalizeConsumerState(response.state) ?? "error";
+  if (metaLastState === "ready") {
+    // Even a report without an Ext ID is a completed lookup.
+    const now = Date.now();
+    for (const id of ids) {
+      const record = response.records?.[id];
+      if (record) metaCache[id] = record;
+      else delete metaCache[id];
+      metaCheckedAt.set(id, now);
     }
-  })();
-  metaRequestKey = key;
-  metaRequest = request;
-  return request;
+    metaRetry.cancel();
+  } else if (metaLastState === "auth_required" || response.retryable === false) {
+    metaBlocked = true;
+    metaRetry.cancel();
+  } else {
+    metaRetry.schedule(parseRetryHints(response));
+  }
+  if (response.cves) Object.assign(cveCache, response.cves);
+  paintMetadata();
+  if (metaChangedWhileLoading && metaLastState === "ready") void refreshMetadata();
 }
 
 function humanizeEnum(value: string): string {
@@ -515,10 +525,10 @@ function fillWaitingRow(
   const link = row.querySelector<HTMLAnchorElement>('a[href*="/VULN-"]');
   if (link) {
     link.setAttribute("href", `/report/vulnerability/${entry.vuln}`);
-    link.textContent = meta?.title || entry.title || entry.vuln;
+    link.textContent = meta?.title || entry.vuln;
   }
   set("report id", entry.vuln);
-  set("status", humanizeEnum(meta?.status || entry.status));
+  set("status", humanizeEnum(meta?.status || ""));
   set("case number", meta?.ticket || "—");
   set("security impact", humanizeEnum(meta?.impact || ""));
   set("bounty", "—");
@@ -544,7 +554,6 @@ const WAITING_GRID_SELECTOR = '[role="grid"]';
 const WAITING_LAYER_SELECTOR = `[${WAITING_LAYER_ATTR}]`;
 let waitingRenderedKey = "";
 let waitingRenderedRowHeight = 55;
-let waitingViewGeneration = 0;
 
 function nativeRows(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>(".ms-DetailsRow")).filter(
@@ -597,7 +606,7 @@ function ensureRowColumnCells(
 ): void {
   const link = row.querySelector<HTMLAnchorElement>('a[href*="/VULN-"]');
   if (!link) return;
-  const id = (link.getAttribute("href") || "").split("/").pop() || "";
+  const id = link.pathname.split("/").pop() || "";
   const cells = Array.from(row.querySelectorAll('[role="gridcell"], td, [class*="-cell"]'));
   const values: Array<[string, string, string, string]> = [
     ["ext-cell", "Ext ID", records[id]?.ext || "", EXT_COLUMN_WIDTHS.ext],
@@ -662,39 +671,22 @@ function layoutWaitingLayer(layer: HTMLElement, grid: HTMLElement, count: number
   layer.style.height = `${count * waitingRenderedRowHeight}px`;
 }
 
-async function applyWaitingView(on: boolean): Promise<void> {
-  // Every call supersedes the previous one. Without this token, overlapping
-  // calls all append their own row set after awaiting metadata (the duplicate
-  // rows) and the last call to start can remove a set another just painted.
-  const generation = ++waitingViewGeneration;
-  const grid = document.querySelector<HTMLElement>(WAITING_GRID_SELECTOR);
-  if (!grid) return;
+function applyWaitingView(on: boolean): void {
   const cases = waitingState.cases;
-  const caseKey = waitingCaseKey(cases);
-  const layer = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
-
-  if (!on || cases.length === 0) {
+  const grid = document.querySelector<HTMLElement>(WAITING_GRID_SELECTOR);
+  if (!on || !cases.length || !grid) {
     teardownWaitingView();
     return;
   }
+  const caseKey = waitingCaseKey(cases);
+  const layer = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
 
-  // Fast path: the overlay for exactly this case set is still mounted. The
-  // MutationObserver schedules this function after our own DOM writes, so a
-  // rebuild here would remove the rows it just rendered.
+  // Fast path: the overlay for exactly this case set is still mounted.
   if (layer && waitingRenderedKey === caseKey && layer.childElementCount === cases.length) {
     layoutWaitingLayer(layer, grid, cases.length);
     for (const row of nativeRows()) row.style.display = "none";
     fillWaitingLayer(layer, cases, metaSnapshot());
-    const versionBefore = metaVersion;
-    const ids = cases.map((entry) => entry.vuln);
-    void ensureMeta(ids)
-      .then((fresh) => {
-        if (generation !== waitingViewGeneration || !waitingState.active) return;
-        if (metaVersion === versionBefore) return;
-        const current = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
-        if (current) fillWaitingLayer(current, waitingState.cases, fresh);
-      })
-      .catch(() => undefined);
+    void refreshMetadata();
     return;
   }
 
@@ -702,7 +694,7 @@ async function applyWaitingView(on: boolean): Promise<void> {
   teardownWaitingView();
   const realRows = nativeRows();
   const template = realRows[0]?.cloneNode(true) as HTMLElement | undefined;
-  if (!template) return; // no native row to mirror — leave the grid alone
+  if (!template) return;
   waitingRenderedRowHeight = realRows[0].offsetHeight || 55;
   const sorted = sortWaitingCases(cases);
   const meta = metaSnapshot();
@@ -734,20 +726,7 @@ async function applyWaitingView(on: boolean): Promise<void> {
   for (const row of realRows) row.style.display = "none";
   waitingRenderedKey = caseKey;
 
-  // Paint first, enrich second. Awaiting the API before the rows existed is
-  // what made a click on the chip show a selected chip with no rows for
-  // several seconds (or until the next reconciliation wiped the grid).
-  const versionBefore = metaVersion;
-  const ids = cases.map((entry) => entry.vuln);
-  void ensureMeta(ids)
-    .then((fresh) => {
-      if (generation !== waitingViewGeneration || !waitingState.active) return;
-      if (metaVersion === versionBefore) return;
-      if (waitingCaseKey(waitingState.cases) !== waitingRenderedKey) return;
-      const current = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
-      if (current) fillWaitingLayer(current, waitingState.cases, fresh);
-    })
-    .catch(() => undefined);
+  void refreshMetadata();
 }
 
 /* ---------------- "Ext ID" and "CVE" columns ---------------- */
@@ -816,25 +795,19 @@ function renderExternalColumns(meta: MetaResult): void {
   }
 }
 
-async function syncExternalIds(): Promise<void> {
+function syncExternalIds(): void {
   if (!extensionAlive()) return;
-  const ids = Array.from(
-    new Set(
-      Array.from(
-        document.querySelectorAll<HTMLAnchorElement>('a[href*="/report/vulnerability/VULN-"]')
-      ).map((anchor) => (anchor.getAttribute("href") || "").split("/").pop() || "")
-    )
-  ).filter(Boolean);
-  if (ids.length === 0) return;
-
-  // Put the columns on the grid from whatever is already cached, before any
-  // network work. They are part of the page's chrome and must not depend on
-  // an API round trip; values fill in when enrichment answers.
+  gridIds.clear();
+  const links = document.querySelectorAll<HTMLAnchorElement>('a[href*="/report/vulnerability/VULN-"]');
+  for (const link of links) {
+    if (link.closest(`[${WAITING_ROW_ATTR}]`)) continue;
+    const id = link.pathname.split("/").pop();
+    if (id) gridIds.add(id);
+  }
+  if (!gridIds.size) return;
   renderExternalColumns(metaSnapshot());
-  const meta = await ensureMeta(ids);
-  if (!extensionAlive()) return;
-  renderExternalColumns(meta);
-  if (waitingState.active) void applyWaitingView(true);
+  if (waitingState.active) applyWaitingView(true);
+  else void refreshMetadata();
 }
 
 // Clone a native pivot button so the chip matches the portal's styling for
@@ -860,9 +833,19 @@ function buildPivotChip(
     // mirror the native selected look while pressed
     if (waitingState.active && selectedClass) chip.className = selectedClass;
     else chip.className = template.className;
-    void applyWaitingView(waitingState.active);
+    applyWaitingView(waitingState.active);
   });
   return chip;
+}
+
+let chipInsertTimer = 0;
+
+function scheduleChipInsertRetry(): void {
+  if (chipInsertTimer) window.clearTimeout(chipInsertTimer);
+  chipInsertTimer = window.setTimeout(() => {
+    chipInsertTimer = 0;
+    void syncPivotChip();
+  }, 600);
 }
 
 // Create the chip if missing, or update its count/state in place. Re-resolve
@@ -898,7 +881,7 @@ function ensureChip(
   chipDebug.appended = !!document.getElementById(PIVOT_CHIP_ID);
   if (!chipDebug.appended) {
     // anchor was detached mid-render — retry shortly with fresh resolution
-    window.setTimeout(() => void syncPivotChip(), 600);
+    scheduleChipInsertRetry();
   }
   return document.getElementById(PIVOT_CHIP_ID) as HTMLButtonElement | null;
 }
@@ -922,68 +905,103 @@ function extensionAlive(): boolean {
 
 let listRefresh: (() => void) | null = null;
 
-// Renders the chip instantly from the background cache, then refreshes the
-// count in place when the cached data is stale. Auth-required and error
-// states are rendered explicitly, never as an endless pending ellipsis.
-async function syncPivotChip(): Promise<void> {
-  if (waitingState.inflight || !extensionAlive()) return;
+function paintWaiting(pivots: HTMLButtonElement[]): void {
+  const { cases, state, error, active } = waitingState;
+  const chip = ensureChip(cases.length, pivots, state, error);
+  chipDebug.lastState = state;
+  chipDebug.lastError = error || "n/a";
+  chipDebug.lastFetchSize = cases.length;
+  chip?.setAttribute("aria-selected", String(active));
+  if (active) applyWaitingView(true);
+}
+
+function updateWaiting(response: AwaitingResponse, pivots: HTMLButtonElement[]): void {
+  const state = normalizeConsumerState(response.state) ?? "error";
+  waitingState.state = state;
+  waitingState.error = state === "error" ? response.error || "portal unavailable" : "";
+  if (state !== "error" || response.cases?.length) {
+    waitingState.cases = response.cases ?? [];
+    waitingState.cachedAt = response.cachedAt ?? 0;
+  }
+  if (response.cves && state === "ready") {
+    cveCache = response.cves;
+    renderExternalColumns(metaSnapshot());
+  }
+  paintWaiting(pivots);
+}
+
+// A cached paint does not count as recovery. A scheduled retry must perform
+// the freshness check even if an older cache entry is still within its TTL.
+async function syncPivotChip(retry = false): Promise<void> {
+  if (!extensionAlive() || waitingState.inflight) return;
   const pivots = findPivotButtons();
-  if (pivots.length === 0) return;
+  if (!pivots.length) return;
+  if (waitingBlocked || waitingRetry.isPending()) {
+    paintWaiting(pivots);
+    return;
+  }
+  const epoch = contentEpoch;
   waitingState.inflight = true;
   chipDebug.syncs++;
   try {
-    // Phase 1: cached render. No cache yet (fresh service worker, first run
-    // after install) → show the pending label instead of a wrong zero.
-    const cached = (await chrome.runtime.sendMessage({
-      type: "getAwaitingCached",
-    })) as AwaitingResponse | undefined;
-    const cachedState = normalizeConsumerState(cached?.state) ?? "pending";
-    waitingState.state = cachedState;
-    waitingState.cachedAt = cached?.cachedAt || 0;
-    if (Array.isArray(cached?.cases)) {
-      waitingState.cases = cached.cases;
-      chipDebug.lastFetchSize = cached.cases.length;
+    if (!retry) {
+      const cached: AwaitingResponse = await chrome.runtime.sendMessage({ type: "getAwaitingCached" });
+      if (epoch !== contentEpoch || !extensionAlive()) return;
+      if (cached) {
+        updateWaiting(cached, pivots);
+        if (cached.state === "auth_required") {
+          waitingBlocked = true;
+          return;
+        }
+        if (cached.state === "ready" && (cached.ageMs ?? Infinity) < WAITING_FRESH_MS) return;
+      }
     }
-    const cachedChip = ensureChip(waitingState.cases.length, pivots, cachedState, "");
-    if (waitingState.active && cachedChip) {
-      cachedChip.setAttribute("aria-selected", "true");
-      // The SPA may have re-rendered the grid; rebuild the filtered view even
-      // when the cached count itself is fresh.
-      void applyWaitingView(true);
+    if (!isUiAvailable()) return;
+    const response: AwaitingResponse = await chrome.runtime.sendMessage({ type: "getAwaiting" });
+    if (epoch !== contentEpoch || !extensionAlive()) return;
+    if (!response) throw new Error("empty waiting response");
+    updateWaiting(response, pivots);
+    if (waitingState.state === "ready") {
+      waitingRetry.cancel();
+    } else if (waitingState.state === "auth_required" || response.retryable === false) {
+      waitingBlocked = true;
+      waitingRetry.cancel();
+    } else {
+      waitingRetry.schedule(parseRetryHints(response));
     }
-    if (cachedState === "ready" && (cached?.ageMs ?? Number.POSITIVE_INFINITY) < 60_000) {
-      return; // fresh enough — skip the network round trip
-    }
-
-    // Phase 2: freshness-checked full refresh.
-    const resp = (await chrome.runtime.sendMessage({
-      type: "getAwaiting",
-    })) as AwaitingResponse | undefined;
-    const state =
-      normalizeConsumerState(resp?.state) ?? (resp?.error ? "error" : "pending");
-    waitingState.state = state;
-    waitingState.error = resp?.error || "";
-    waitingState.cachedAt = resp?.cachedAt || 0;
-    if (Array.isArray(resp?.cases)) {
-      waitingState.cases = resp.cases;
-      chipDebug.lastFetchSize = resp.cases.length;
-    }
-    const chip = ensureChip(waitingState.cases.length, pivots, state, waitingState.error);
-    chipDebug.lastState = state;
-    if (waitingState.active && chip) {
-      chip.setAttribute("aria-selected", "true");
-      void applyWaitingView(true); // re-render injected rows with fresh data
-    }
-  } catch (e) {
-    chipDebug.lastError = String(e);
-    if (!extensionAlive()) return; // orphaned by an extension reload — stay quiet
-    waitingState.state = "error";
-    waitingState.error = String(e);
-    ensureChip(waitingState.cases.length, pivots, "error", waitingState.error);
-    console.warn("MSRC helper: awaiting filter unavailable", e);
+  } catch (error) {
+    if (epoch !== contentEpoch || !extensionAlive()) return;
+    waitingRetry.schedule();
+    updateWaiting({ state: "error", error: String(error) }, pivots);
   } finally {
-    waitingState.inflight = false;
+    if (epoch === contentEpoch) waitingState.inflight = false;
   }
+}
+
+function resetContentAuthRecovery(clearData: boolean): void {
+  contentEpoch++;
+  metaRetry.cancel();
+  waitingRetry.cancel();
+  metaLoading = false;
+  metaBlocked = false;
+  waitingBlocked = false;
+  waitingState.inflight = false;
+  metaLastState = "pending";
+  metaCheckedAt.clear();
+  if (!clearData) return;
+
+  metaCache = {};
+  cveCache = {};
+  gridIds.clear();
+  waitingState.cases = [];
+  waitingState.active = false;
+  waitingState.cachedAt = 0;
+  waitingState.state = "pending";
+  waitingState.error = "";
+  teardownWaitingView();
+  renderExternalColumns(metaSnapshot());
+  const pivots = findPivotButtons();
+  if (pivots.length) paintWaiting(pivots);
 }
 
 /* ---------------- API proxy relay ---------------- */
@@ -1004,7 +1022,6 @@ function handleApiGet(
   const payload = typeof body === "string" ? { body } : {};
   const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const replyEvent = `msrc-helper-apiget-reply-${nonce}`;
-  const { promise, resolve } = Promise.withResolvers<void>();
   let settled = false;
   let timer = 0;
   const reply = (payload: unknown): void => {
@@ -1020,20 +1037,17 @@ function handleApiGet(
     window.clearTimeout(timer);
     window.removeEventListener(replyEvent, onReply);
     reply((ev as CustomEvent).detail);
-    resolve();
   };
   timer = window.setTimeout(() => {
     if (settled) return;
     settled = true;
     window.removeEventListener(replyEvent, onReply);
     reply({ error: "proxy timeout" });
-    resolve();
-  }, API_PROXY_TIMEOUT_MS);
+  }, proxyTimeoutMs(url));
   window.addEventListener(replyEvent, onReply, { once: true });
   window.dispatchEvent(
     new CustomEvent("msrc-helper-apiget", { detail: { url, nonce, ...payload } })
   );
-  void promise;
   return true; // async sendResponse
 }
 
@@ -1171,7 +1185,7 @@ function mountListTools(): void {
     window.clearTimeout(timer);
     timer = window.setTimeout(() => {
       void syncPivotChip();
-      void syncExternalIds();
+      syncExternalIds();
       sizeNativeColumns();
     }, 600);
   };
@@ -1185,18 +1199,41 @@ function mountListTools(): void {
     childList: true,
     subtree: true,
   });
+  const resumeRecovery = (): void => {
+    metaRetry.resume();
+    waitingRetry.resume();
+  };
   // Coming back to the tab is the natural moment to refresh the count after
   // sleep or a portal-side token renewal.
-  window.addEventListener("focus", schedule);
-  window.addEventListener("online", schedule);
-  window.addEventListener("msrc-helper-refresh", schedule);
+  window.addEventListener("focus", () => {
+    resumeRecovery();
+    schedule();
+  });
+  window.addEventListener("online", () => {
+    resumeRecovery();
+    schedule();
+  });
+  window.addEventListener("offline", () => {
+    metaRetry.pause();
+    waitingRetry.pause();
+  });
+  window.addEventListener("msrc-helper-refresh", () => {
+    resumeRecovery();
+    schedule();
+  });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") schedule();
+    if (document.visibilityState === "visible") {
+      resumeRecovery();
+      schedule();
+    } else {
+      metaRetry.pause();
+      waitingRetry.pause();
+    }
   });
   // A previous instance may have left its Waiting overlay and hidden native
   // rows behind. Restore the portal's grid before the first sync.
   if (document.querySelector(`[${WAITING_LAYER_ATTR}],[${WAITING_ROW_ATTR}]`)) {
-    void applyWaitingView(false);
+    applyWaitingView(false);
   }
   schedule();
 
@@ -1239,8 +1276,8 @@ function start(): void {
       return true;
     }
     if (msg?.type === "authStateChanged") {
-      metaRetryAfter = 0; // a new auth state deserves a fresh meta request
-      listRefresh?.();
+      resetContentAuthRecovery(msg.clearData === true);
+      listRefresh?.(); // a new auth state deserves a fresh request
       sendResponse(true);
       return false;
     }
