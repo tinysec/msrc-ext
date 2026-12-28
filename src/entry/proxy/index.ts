@@ -33,6 +33,7 @@ import {
 import { executeAuthenticatedRead, ExecuteResult } from "../../lib/authorized-read";
 import {
   AUTH_RETRY_WAIT_MS,
+  GRAPHQL_API,
   TOKEN_WAIT_MS,
   isGraphqlUrl,
   parseXhrResponse,
@@ -42,6 +43,8 @@ import {
 import { isSafeReadRequest } from "../../lib/safe-read";
 import { isRecord } from "../../lib/validate";
 import { NativeReportIndex } from "../../lib/report-metadata";
+import { listQuery, ReportScan } from "../../lib/report-scan";
+import { ReportRecovery } from "./report-recovery";
 
 const API_ORIGIN = "https://api.msrc.microsoft.com/";
 
@@ -89,25 +92,50 @@ const tokenStore = new TokenStore(runtime, readSessionToken);
 const nativeReports = new NativeReportIndex();
 const onReportList = () => /^\/report\/vulnerability\/?$/i.test(location.pathname);
 
-// Only observe the portal's own authenticated list responses. Never retain a
-// response, credentials, or the rest of a report in the index.
-function observeList(xhr: XMLHttpRequest, account: string): void {
-  xhr.addEventListener("loadend", () => {
-    if (xhr.status !== 200 || !isGraphqlUrl(xhr.responseURL) || !onReportList() ||
-        tokenStore.usable()?.account !== account) return;
-    let body: unknown = xhr.response;
-    if (typeof body === "string") {
-      if (!body.includes('"vulnerabilityReports"')) return;
-      try {
-        body = JSON.parse(body);
-      } catch {
-        return; // normal lookup handles missing or malformed native data
-      }
-    }
-    if (nativeReports.add(account, body, Date.now())) {
-      window.dispatchEvent(new Event("msrc-helper-list-loaded"));
-    }
-  }, { once: true });
+const recovery: ReportRecovery = new ReportRecovery(() => {
+  if (onReportList()) reportScan.retryFailed();
+});
+const reportScan = new ReportScan(runtime, async (body, account) => {
+  const token = tokenStore.usable();
+  if (!onReportList() || !token || token.account !== account) return { status: 0, error: "account changed" };
+  const reply = await sendXhr("POST", GRAPHQL_API, body, token.token);
+  if (reply.status === 401) tokenStore.reject(token.token);
+  if (!onReportList() || tokenStore.usable()?.account !== account) return { status: 0, error: "account changed" };
+  if (reply.status === 200 && nativeReports.add(account, reply.body, Date.now())) {
+    window.dispatchEvent(new Event("msrc-helper-list-loaded"));
+  }
+  return reply;
+}, update => recovery.update(update));
+
+window.addEventListener("msrc-helper-scan-view", () => {
+  if (!onReportList()) {
+    reportScan.clear();
+    return;
+  }
+  recovery.sync(!!document.querySelector('button[data-msrc-helper-owner][aria-selected="true"]'));
+});
+window.addEventListener("pagehide", () => reportScan.clear());
+
+// The queue holds only the native XHR, not a second copy of its credentials.
+// A queued request may outlive the original token, tab or account.
+interface ListAuth {
+  account: string;
+  expiresAt: number;
+}
+const listAuth = new WeakMap<XMLHttpRequest, ListAuth>();
+const asyncPosts = new WeakSet<XMLHttpRequest>();
+
+function readListReply(xhr: XMLHttpRequest, account: string): ExecuteResult {
+  if (!onReportList() || tokenStore.usable()?.account !== account) return { status: 0, error: "account changed" };
+  const status = xhr.status;
+  const retryAfterMs = responseRetryAfterMs(status, name => xhr.getResponseHeader(name));
+  if (status !== 200 || !isGraphqlUrl(xhr.responseURL)) return { status, retryAfterMs };
+  const raw: unknown = xhr.response;
+  const result = typeof raw === "string" ? parseXhrResponse(status, raw) : { status, body: raw };
+  if (nativeReports.add(account, result.body, Date.now())) {
+    window.dispatchEvent(new Event("msrc-helper-list-loaded"));
+  }
+  return result;
 }
 
 // Reply synchronously for just the requested grid rows. Do not broadcast
@@ -128,7 +156,10 @@ window.addEventListener("msrc-helper-list-read", (event) => {
     detail: { account, records },
   }));
 });
-window.addEventListener("msrc-helper-list-clear", () => nativeReports.bind(null));
+window.addEventListener("msrc-helper-list-clear", () => {
+  nativeReports.bind(null);
+  reportScan.clear();
+});
 
 function rememberAuthorization(url: string, header: string | null, xhr?: XMLHttpRequest): void {
   if (!header || !url.startsWith(API_ORIGIN)) return;
@@ -138,11 +169,13 @@ function rememberAuthorization(url: string, header: string | null, xhr?: XMLHttp
   if (token.length < 100) return; // an access token, not a placeholder
   const identity = tokenIdentity(token);
   if (identity.expiresAt !== 0 && identity.expiresAt <= Date.now() + TOKEN_SKEW_MS) return;
-  const changed = tokenStore.evidence()?.token !== token;
+  const previous = tokenStore.evidence();
+  const changed = previous?.token !== token;
+  if (previous?.account !== identity.account) reportScan.clear();
   tokenStore.remember(token, identity.expiresAt, identity.account);
   nativeReports.bind(identity.account);
   if (xhr && identity.account && onReportList() && isGraphqlUrl(url)) {
-    observeList(xhr, identity.account);
+    listAuth.set(xhr, { account: identity.account, expiresAt: identity.expiresAt });
   }
   if (changed) {
     try {
@@ -165,6 +198,7 @@ const xhrUrls = new WeakMap<XMLHttpRequest, string>();
 function installTokenCapture(): void {
   const nativeOpen = XMLHttpRequest.prototype.open;
   const nativeSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const nativeSend = XMLHttpRequest.prototype.send;
 
   XMLHttpRequest.prototype.open = function (
     this: XMLHttpRequest,
@@ -174,6 +208,9 @@ function installTokenCapture(): void {
   ): void {
     try {
       xhrUrls.set(this, String(url));
+      listAuth.delete(this);
+      if (rest[0] !== false && method.toUpperCase() === "POST") asyncPosts.add(this);
+      else asyncPosts.delete(this);
     } catch {
       // instrumentation must never break the page's request
     }
@@ -194,6 +231,49 @@ function installTokenCapture(): void {
     }
     Reflect.apply(nativeSetRequestHeader, this, [name, value]);
   } as typeof XMLHttpRequest.prototype.setRequestHeader;
+
+  XMLHttpRequest.prototype.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
+    const auth = listAuth.get(this);
+    if (!auth || !onReportList()) return nativeSend.call(this, body);
+    const request = asyncPosts.has(this) && listQuery(xhrUrls.get(this) || "", body);
+    if (request) {
+      const cancel = () => {
+        if (this.readyState !== XMLHttpRequest.OPENED) return;
+        this.abort();
+        // abort() on an unsent XHR does not notify Axios by itself.
+        this.dispatchEvent(new ProgressEvent("abort"));
+      };
+      const queued = reportScan.accept(request, auth.account, {
+        cancel,
+        send: async () => {
+          if (this.readyState !== XMLHttpRequest.OPENED || listAuth.get(this) !== auth) {
+            return { status: 0, error: "cancelled" };
+          }
+          if (!onReportList() || tokenStore.usable()?.account !== auth.account) {
+            cancel();
+            return { status: 0, error: "account changed" };
+          }
+          if (auth.expiresAt && auth.expiresAt <= Date.now() + TOKEN_SKEW_MS) {
+            cancel();
+            return { status: 0, error: "expired" };
+          }
+          const { promise, resolve } = Promise.withResolvers<ExecuteResult>();
+          this.addEventListener("abort", () => resolve({ status: 0, error: "cancelled" }), { once: true });
+          this.addEventListener("loadend", () => resolve(readListReply(this, auth.account)), { once: true });
+          try {
+            nativeSend.call(this, body);
+          } catch {
+            cancel();
+            return { status: 0, error: "cancelled" };
+          }
+          return promise;
+        },
+      });
+      if (queued) return;
+    }
+    this.addEventListener("loadend", () => readListReply(this, auth.account), { once: true });
+    nativeSend.call(this, body);
+  };
 
   if (typeof window.fetch === "function") {
     const nativeFetch = window.fetch;
