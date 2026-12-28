@@ -12,7 +12,8 @@
 // switch or a confirmed logout clears the caches.
 
 import { AuthSnapshot } from "../../lib/auth";
-import { GRAPHQL_API } from "../../lib/portal-transport";
+import { GQL_BATCH, GRAPHQL_API } from "../../lib/portal-transport";
+import { reportTitle } from "../../lib/report-metadata";
 import { PortalReadError, PortalReads, PortalReply } from "../../lib/portal-reads";
 import { retireStoredPortalPersistence } from "../../lib/portal-persistence";
 import {
@@ -23,7 +24,7 @@ import {
   PersistedAuth,
   PortalSignal,
 } from "../../lib/session";
-import { isUnreadSnapshot, refreshUnread, unreadCases } from "../../lib/unread";
+import { UnreadSnapshot, isUnreadSnapshot, refreshUnread, unreadCases } from "../../lib/unread";
 import { isRecord } from "../../lib/validate";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
@@ -32,7 +33,6 @@ const MESSAGE_API = "https://api.msrc.microsoft.com/message";
 const NOTIFICATION_API = "https://api.msrc.microsoft.com/portal/v2.0/notification";
 const CHUNK = 40; // ids per `in (...)` query, keeps URLs short
 const PAGE = 100; // the API rejects $top above 100
-const GQL_BATCH = 20;
 const POLL_ALARM = "msrc-notify-poll";
 const POLL_RECOVERY_ALARM = "msrc-notify-recovery";
 const LOGOUT_ALARM = "msrc-auth-logout-check";
@@ -50,7 +50,7 @@ const NOTIFICATION_CACHE_KEY = "notificationCache";
 const LEGACY_SESSION_SNAPSHOT = "msalSnapshot";
 const LEGACY_PERSISTENT_SNAPSHOT = "msalSnapshotPersistent";
 
-const REPORT_FIELDS = "reportNumber title status externalId ticketNumber securityImpact lastActivityOn";
+const REPORT_FIELDS = "reportNumber title summary status externalId ticketNumber securityImpact lastActivityOn";
 const BOARD_FIELDS =
   "reportNumber externalId title status severity securityImpact bounty createdOn lastActivityOn";
 const MESSAGE_FIELDS = "reportNumber title status externalId";
@@ -326,6 +326,7 @@ async function clearAccountData(): Promise<void> {
   cacheGeneration++;
   resetAwaitingMemory();
   unreadInflight = null;
+  unreadCheckpoint = null;
   await enqueueStorage(async () => {
     await chrome.storage.session.remove([
       AWAITING_CACHE_KEY,
@@ -626,7 +627,7 @@ async function fetchReports(ids: string[], fields = REPORT_FIELDS): Promise<Port
       }
       out.push({
         reportNumber: item.reportNumber,
-        title: typeof item.title === "string" ? item.title : undefined,
+        title: reportTitle(item),
         status: typeof item.status === "string" ? item.status : undefined,
         externalId: typeof item.externalId === "string" ? item.externalId : undefined,
         ticketNumber: typeof item.ticketNumber === "string" ? item.ticketNumber : undefined,
@@ -940,51 +941,63 @@ interface UnreadResponse {
   cases: ReturnType<typeof unreadCases>;
   state: ConsumerState;
   cachedAt?: number;
+  progress?: { scanned: number; total?: number };
 }
 
 let unreadInflight: Promise<UnreadResponse> | null = null;
+let unreadCheckpoint: DataCache | null = null;
 
-async function loadUnread(): Promise<UnreadResponse> {
-  const account = authSession.account;
-  const generation = cacheGeneration;
-  const current = () => generation === cacheGeneration &&
-    authSession.account === account && authSession.phase === "ready";
-  const cached = account ? await readDataCache(UNREAD_CACHE_KEY) : null;
-  const previous = cached && authSession.mayServeCache(cached.account) && isUnreadSnapshot(cached.value)
-    ? cached.value : null;
-  try {
-    // The portal can return read:true for a "read eq false" query. Inspect
-    // the actual flag, including edits to older messages, not the latest
-    // message fingerprint used by Waiting or the notification badge.
-    const snapshot = await refreshUnread(previous, PAGE, (skip) => {
-      if (!current()) throw new PortalAuthError(null, "account changed");
-      return portalReads.read(
-        `${MESSAGE_API}?$orderBy=modifiedOn%20desc&$filter=conversationId%20eq%20null&$top=${PAGE}&$skip=${skip}`
-      );
-    });
-    if (!current()) throw new PortalAuthError(null, "account changed");
-    if (account) void saveDataCache(UNREAD_CACHE_KEY, snapshot, account);
-    return { cases: unreadCases(snapshot), state: "ready", cachedAt: Date.now() };
-  } catch (error) {
-    const usable = current() && !(error instanceof PortalAuthError) && previous;
-    return {
-      cases: usable ? unreadCases(usable) : [],
-      cachedAt: usable ? cached?.fetchedAt : 0,
-      ...failureState(error),
-    };
-  }
+function unreadResult(snapshot: UnreadSnapshot, cachedAt: number) {
+  const { cursor } = snapshot;
+  return {
+    cases: unreadCases(snapshot),
+    cachedAt,
+    progress: cursor && { scanned: cursor.scanned, total: cursor.total },
+  };
 }
 
-function getUnread(): Promise<UnreadResponse> {
-  if (authSession.phase !== "ready") {
-    return Promise.resolve({ cases: [], state: authSession.consumerState() });
+async function getUnread(displayed: number): Promise<UnreadResponse> {
+  if (authSession.phase !== "ready") return { cases: [], state: authSession.consumerState() };
+  const account = authSession.account;
+  if (!account) return { cases: [], state: "auth_required" };
+  const generation = cacheGeneration;
+  const current = () => generation === cacheGeneration && authSession.mayServeCache(account);
+  const cached = unreadCheckpoint ?? await readDataCache(UNREAD_CACHE_KEY);
+  if (!current()) return { cases: [], state: "pending" };
+  const previous = cached?.account === account && isUnreadSnapshot(cached.value) ? cached.value : null;
+
+  // A new or resumed tab must see already available rows before joining a
+  // slow page. Only the worker's checkpoint determines the actual offset.
+  if (previous && cached && (previous.cursor?.scanned ?? 0) !== displayed) {
+    return { ...unreadResult(previous, cached.fetchedAt), state: "ready" };
   }
   if (unreadInflight) return unreadInflight;
-  const job = loadUnread().finally(() => {
-    if (unreadInflight === job) unreadInflight = null;
-  });
+  const job = (async (): Promise<UnreadResponse> => {
+    try {
+      // The server can return read:true for "read eq false". Inspect the
+      // actual flag, including read receipts on older messages.
+      const snapshot = await refreshUnread(previous, PAGE, skip => portalReads.read(
+        `${MESSAGE_API}?$orderBy=modifiedOn%20desc&$filter=conversationId%20eq%20null&$top=${PAGE}&$skip=${skip}` +
+        (previous ? "" : "&$count=true")
+      ));
+      if (!current()) throw new PortalAuthError(null, "account changed");
+      const fetchedAt = Date.now();
+      // Keep progress in memory too, so a storage failure cannot loop on page 1.
+      unreadCheckpoint = snapshot.cursor ? { account, fetchedAt, value: snapshot } : null;
+      void saveDataCache(UNREAD_CACHE_KEY, snapshot, account);
+      return { ...unreadResult(snapshot, fetchedAt), state: "ready" };
+    } catch (error) {
+      const fallback = previous && cached && current() && !(error instanceof PortalAuthError)
+        ? unreadResult(previous, cached.fetchedAt) : { cases: [] };
+      return { ...fallback, ...failureState(error) };
+    }
+  })();
   unreadInflight = job;
-  return job;
+  try {
+    return await job;
+  } finally {
+    if (unreadInflight === job) unreadInflight = null;
+  }
 }
 
 /* ---------------- new-message list ---------------- */
@@ -1290,7 +1303,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         if (msg.type === "getUnread") {
           proxyTabId = sender.tab?.id;
-          sendResponse(await getUnread());
+          sendResponse(await getUnread(msg.displayed ?? 0));
         } else {
           sendResponse(await cachedAwaitingResponse());
         }
@@ -1323,14 +1336,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : [];
           await ensureAuthLoaded();
           await loadAwaitingFromStorage();
-          // Messages and report metadata are independent. Both go through
-          // the same global admission limit, including all their pages.
+          // Waiting supplies CVEs independently. Do not block titles and
+          // Ext IDs on a slow or retried message-history request.
           const startAccount = authSession.account;
           const generation = cacheGeneration;
-          const messages = authSession.phase === "ready"
-            ? awaiting.inflight ?? (!awaiting.cvesComputed ? getAwaiting(sender.tab?.id) : null)
-            : null;
-          const [reports, waiting] = await Promise.all([fetchReports(ids), messages]);
+          const reports = await fetchReports(ids);
           if (generation !== cacheGeneration ||
               (startAccount !== null && authSession.account !== startAccount)) {
             // The first successful fetch may bind the first account; a
@@ -1360,7 +1370,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({
             records,
             cves: authSession.mayServeCache(awaiting.account) ? awaiting.cves : {},
-            state: waiting?.state === "auth_required" ? "auth_required" : "ready",
+            state: authSession.consumerState(),
           });
         } catch (e) {
           sendResponse({

@@ -22,7 +22,9 @@ import {
   persistenceWriteDue,
 } from "../../lib/portal-persistence";
 import { isRecord } from "../../lib/validate";
-import { proxyTimeoutMs } from "../../lib/portal-transport";
+import { GQL_BATCH, proxyTimeoutMs } from "../../lib/portal-transport";
+import type { ReportMeta } from "../../lib/report-metadata";
+import { PAGER_SELECTOR, REPORT_PAGE_SIZE, renderPager, restorePager } from "../../lib/report-pager";
 import { RetryTimer, isUiAvailable, parseRetryHints } from "../../lib/view-recovery";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
@@ -140,6 +142,7 @@ function applyConfirmedPortalLogout(): void {
   lastPersistedTokenAt = 0;
   lastPersistenceWriteAt = 0;
   lastPortalAuth = null;
+  window.dispatchEvent(new Event("msrc-helper-list-clear"));
 
   let cookieHeader: string;
   try {
@@ -163,6 +166,7 @@ interface PivotCase {
 
 interface PivotResponse {
   cases?: (PivotCase | { vuln: string; waitedSince: string })[];
+  progress?: { scanned: number; total?: number };
   cves?: Record<string, string>;
   state?: ConsumerState;
   error?: string;
@@ -170,14 +174,6 @@ interface PivotResponse {
   ageMs?: number;
   retryAfterMs?: number;
   retryable?: boolean;
-}
-
-interface ReportMeta {
-  ext: string;
-  title: string;
-  status: string;
-  ticket: string;
-  impact: string;
 }
 
 interface MetaResponse {
@@ -251,6 +247,9 @@ function queryProxyAuth(timeoutMs = AUTH_STATUS_TIMEOUT_MS): Promise<ProxyAuthSn
   const { promise, resolve } = Promise.withResolvers<ProxyAuthSnapshot | null>();
   const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const replyEvent = `msrc-helper-authstatus-reply-${nonce}`;
+  // The isolated script can run before the MAIN-world listener at
+  // document_start. Retry the pending probe as soon as that world is live.
+  const request = () => window.dispatchEvent(new CustomEvent("msrc-helper-authstatus", { detail: { nonce } }));
   let settled = false;
   let timer = 0;
   let listener: ((ev: Event) => void) | null = null;
@@ -259,6 +258,7 @@ function queryProxyAuth(timeoutMs = AUTH_STATUS_TIMEOUT_MS): Promise<ProxyAuthSn
     settled = true;
     window.clearTimeout(timer);
     if (listener) window.removeEventListener(replyEvent, listener);
+    window.removeEventListener("msrc-helper-token-captured", request);
     resolve(value);
   };
   const onReply = (ev: Event): void => {
@@ -268,7 +268,8 @@ function queryProxyAuth(timeoutMs = AUTH_STATUS_TIMEOUT_MS): Promise<ProxyAuthSn
   listener = onReply;
   timer = window.setTimeout(() => finish(null), timeoutMs);
   window.addEventListener(replyEvent, onReply, { once: true });
-  window.dispatchEvent(new CustomEvent("msrc-helper-authstatus", { detail: { nonce } }));
+  window.addEventListener("msrc-helper-token-captured", request, { once: true });
+  request();
   return promise;
 }
 
@@ -343,12 +344,16 @@ function pivotState(name: Pivot) {
     state: "pending" as ConsumerState,
     error: "",
     cachedAt: 0,
+    progress: undefined as PivotResponse["progress"],
+    waitingForSession: false,
     retry: new RetryTimer({ onRetry: () => void syncPivot(name, true) }),
   };
 }
 
 const views = { Waiting: pivotState("Waiting"), Unread: pivotState("Unread") };
 let activePivot: Pivot | null = null;
+let pivotPage = 0;
+let visibleCases: PivotCase[] = [];
 
 const chipDebug = {
   syncs: 0,
@@ -359,11 +364,18 @@ const chipDebug = {
 };
 
 function chipTitle(name: Pivot): string {
-  const { state, cases, error } = views[name];
+  const { state, cases, error, progress, waitingForSession } = views[name];
+  if (waitingForSession) return "Waiting for the portal to confirm your signed-in session.";
+  if (progress) {
+    const { scanned, total } = progress;
+    const checked = total ? `${scanned} of ${total}` : String(scanned);
+    const status = state === "error" ? `Sync paused: ${error}.` : "Checking unread replies.";
+    return `${status} ${checked} messages checked. ${cases.length} case(s) found so far.`;
+  }
   if (state === "ready") {
     return name === "Waiting"
       ? "Cases where your message is the latest in the thread, oldest first."
-      : "Cases with unread MSRC replies, newest first. Excludes routine case openings and receipts.";
+      : "Unread MSRC replies since your last reply on each case, newest first. Excludes routine case openings and receipts.";
   }
   if (state === "auth_required") return `Sign in to the MSRC portal to load ${name} cases.`;
   if (state === "pending") return `Checking ${name} cases…`;
@@ -398,7 +410,7 @@ let metaBlocked = false;
 let cveCache: Record<string, string> = {};
 let metaCache: Record<string, ReportMeta> = {};
 const metaCheckedAt = new Map<string, number>();
-const gridIds = new Set<string>();
+const gridTitles = new Map<string, string>();
 const metaRetry = new RetryTimer({ onRetry: () => void refreshMetadata() });
 
 function metaSnapshot(): MetaResult {
@@ -410,36 +422,83 @@ function paintMetadata(): void {
   renderExternalColumns(snapshot);
   if (!activePivot) return;
   const layer = document.querySelector<HTMLElement>(PIVOT_LAYER_SELECTOR);
-  if (layer) fillPivotLayer(layer, views[activePivot].cases, snapshot);
+  if (layer) fillPivotLayer(layer, visibleCases, snapshot);
 }
 
-// Take one snapshot of the current grid and overlay. While a slow request is
-// running, only the latest view matters; never queue a job per DOM mutation.
-async function refreshMetadata(): Promise<void> {
-  if (!extensionAlive() || metaBlocked || metaRetry.isPending()) return;
+// A native page can arrive before the filter is selected or while an
+// independent request is in flight. Paint immediately in both cases.
+function useNativeReports(ids: Set<string>, cutoff: number): void {
+  const auth = lastPortalAuth;
+  if (auth?.state !== "ok" || !auth.account) return;
+  const nonce = crypto.randomUUID();
+  const reply = `msrc-helper-list-reply-${nonce}`;
+  const receive = (event: Event) => {
+    const data: unknown = (event as CustomEvent).detail;
+    if (!isRecord(data) || data.account !== auth.account || !isRecord(data.records)) return;
+    let changed = false;
+    for (const id of ids) {
+      const row = data.records[id];
+      if (!isRecord(row) || typeof row.fetchedAt !== "number" ||
+          !(row.fetchedAt > (metaCheckedAt.get(id) ?? 0))) continue;
+      const m = row.meta;
+      if (!isRecord(m) || typeof m.title !== "string" || !m.title ||
+          typeof m.ext !== "string" || typeof m.status !== "string" ||
+          typeof m.ticket !== "string" || typeof m.impact !== "string") continue;
+      metaCache[id] = { title: m.title, ext: m.ext, status: m.status, ticket: m.ticket, impact: m.impact };
+      metaCheckedAt.set(id, row.fetchedAt);
+      if (row.fetchedAt > cutoff) ids.delete(id);
+      changed = true;
+    }
+    if (changed) {
+      if (!ids.size) metaLastState = "ready";
+      paintMetadata();
+    }
+  };
+  window.addEventListener(reply, receive, { once: true });
+  window.dispatchEvent(new CustomEvent("msrc-helper-list-read", { detail: { nonce, ids: [...ids] } }));
+  window.removeEventListener(reply, receive);
+}
+
+async function refreshMetadata(cutoff = Date.now() - META_TTL_MS, nativeOnly = false): Promise<void> {
+  if (!extensionAlive()) return;
+  const ids = new Set<string>();
+  if (activePivot) {
+    for (const { vuln } of visibleCases) {
+      if ((metaCheckedAt.get(vuln) ?? 0) <= cutoff) ids.add(vuln);
+    }
+  }
+  for (const id of gridTitles.keys()) {
+    if ((metaCheckedAt.get(id) ?? 0) <= cutoff) ids.add(id);
+  }
+  // Warm just the first screen once, not every unread case on every poll.
+  const unread = views.Unread;
+  if (!activePivot && gridTitles.size && isUiAvailable() && unread.state === "ready" && !unread.progress) {
+    for (let i = 0; i < Math.min(REPORT_PAGE_SIZE, unread.cases.length); i++) {
+      const id = unread.cases[i].vuln;
+      if (!metaCheckedAt.has(id)) ids.add(id);
+    }
+  }
+  if (!ids.size) return;
+  useNativeReports(ids, cutoff);
+  if (!ids.size || nativeOnly || metaBlocked || metaRetry.isPending()) return;
   if (metaLoading) {
     metaChangedWhileLoading = true;
     return;
   }
-  // A newly opened background tab should join the foreground tab's request.
-  // Only subsequent refreshes and retries wait for the tab to be visible.
+  // A newly opened background tab may join the foreground tab's request.
   if (!navigator.onLine || (metaLastState !== "pending" && !isUiAvailable())) return;
-  const ids = new Set(gridIds);
-  if (activePivot) {
-    for (const entry of views[activePivot].cases) ids.add(entry.vuln);
-  }
-  const cutoff = Date.now() - META_TTL_MS;
+  const batch: string[] = [];
   for (const id of ids) {
-    if ((metaCheckedAt.get(id) ?? 0) > cutoff) ids.delete(id);
+    batch.push(id);
+    if (batch.length === GQL_BATCH) break;
   }
-  if (!ids.size) return;
 
   const epoch = contentEpoch;
   metaLoading = true;
   metaChangedWhileLoading = false;
   let response: MetaResponse;
   try {
-    response = await chrome.runtime.sendMessage({ type: "getReportMeta", ids: [...ids] });
+    response = await chrome.runtime.sendMessage({ type: "getReportMeta", ids: batch });
     if (!response) throw new Error("empty metadata response");
   } catch (error) {
     response = { state: "error", error: String(error) };
@@ -450,10 +509,9 @@ async function refreshMetadata(): Promise<void> {
   if (metaLastState === "ready") {
     // Even a report without an Ext ID is a completed lookup.
     const now = Date.now();
-    for (const id of ids) {
+    for (const id of batch) {
       const record = response.records?.[id];
       if (record) metaCache[id] = record;
-      else delete metaCache[id];
       metaCheckedAt.set(id, now);
     }
     metaRetry.cancel();
@@ -465,7 +523,11 @@ async function refreshMetadata(): Promise<void> {
   }
   if (response.cves) Object.assign(cveCache, response.cves);
   paintMetadata();
-  if (metaChangedWhileLoading && metaLastState === "ready") void refreshMetadata();
+  if (metaLastState === "ready" && (metaChangedWhileLoading || ids.size > batch.length)) {
+    // Keep the same cutoff across a slow pass so earlier batches cannot
+    // expire and starve the remaining rows.
+    void refreshMetadata(cutoff);
+  }
 }
 
 function humanizeEnum(value: string): string {
@@ -491,9 +553,7 @@ function fillPivotRow(
   row: HTMLElement,
   entry: PivotCase,
   meta: ReportMeta | undefined,
-  cve: string,
-  indexes: Map<string, number>,
-  state: ConsumerState
+  indexes: Map<string, number>
 ): void {
   const cells = Array.from(
     row.querySelectorAll('[role="gridcell"], td, [class*="-cell"]')
@@ -502,13 +562,35 @@ function fillPivotRow(
     const index = indexes.get(headerName);
     if (index !== undefined && cells[index]) cells[index].textContent = text;
   };
-  // The portal has a second, accessible "open report" link at the far
-  // end of the row. Neither link may point to the row we cloned.
-  row.querySelectorAll<HTMLAnchorElement>('a[href*="/VULN-"]').forEach((link, index) => {
-    link.href = `/report/vulnerability/${entry.vuln}`;
-    link.title = meta?.title || entry.vuln;
-    link.textContent = index === 0 ? link.title : `Open ${entry.vuln}`;
-  });
+  // The accessible "open report" link can be the only link on a draft
+  // or partially rendered donor row. It isn't the visible title cell.
+  const titleCell = row.querySelector<HTMLElement>('[data-automation-key="summary"]')
+    ?? cells[indexes.get("title short description") ?? indexes.get("title") ?? -1];
+  const href = `/report/vulnerability/${entry.vuln}`;
+  let title = meta?.title || gridTitles.get(entry.vuln);
+  if (!title) {
+    const state = metaLastState === "ready" ? "pending" : metaLastState;
+    title = metaCheckedAt.has(entry.vuln) ? entry.vuln : `${entry.vuln} · ${stateTitle(state, "title")}`;
+  }
+  let primary = titleCell
+    ? titleCell.querySelector("a")
+    : row.querySelector<HTMLAnchorElement>('a[href*="/VULN-"]');
+  if (titleCell && !primary) {
+    primary = document.createElement("a");
+    primary.className = "ms-Link";
+    titleCell.replaceChildren(primary);
+  }
+  if (primary) {
+    primary.href = href;
+    primary.title = title;
+    primary.textContent = title;
+  }
+  for (const link of row.querySelectorAll<HTMLAnchorElement>('a[href*="/VULN-"]')) {
+    if (link === primary) continue;
+    link.href = href;
+    link.title = title;
+    link.textContent = `Open ${entry.vuln}`;
+  }
   set("report id", entry.vuln);
   set("status", humanizeEnum(meta?.status || ""));
   set("case number", meta?.ticket || "—");
@@ -517,18 +599,6 @@ function fillPivotRow(
   set("last modified", entry.createdOn ? new Date(entry.createdOn).toLocaleDateString() : "—");
   set("message info", activePivot === "Unread" ? "Unread" : "");
   set("status reason", "");
-  const extCell = row.querySelector(`[${EXT_CELL_ATTR}="ext-cell"]`) as HTMLElement | null;
-  if (extCell) {
-    extCell.textContent = meta?.ext || "—";
-    extCell.title = meta?.ext ? `Ext ID: ${meta.ext}` : stateTitle(state, "Ext ID");
-    extCell.dataset.msrcHelperState = state;
-  }
-  const cveCell = row.querySelector(`[${EXT_CELL_ATTR}="cve-cell"]`) as HTMLElement | null;
-  if (cveCell) {
-    cveCell.textContent = cve || "—";
-    cveCell.title = cve ? `CVE: ${cve}` : stateTitle(state, "CVE");
-    cveCell.dataset.msrcHelperState = state;
-  }
 }
 
 const PIVOT_LAYER_ATTR = "data-msrc-helper-layer";
@@ -542,6 +612,8 @@ function nativeRows(): HTMLElement[] {
 }
 
 function teardownPivotView(): void {
+  visibleCases = [];
+  restorePager();
   for (const node of document.querySelectorAll(`${PIVOT_LAYER_SELECTOR},[${PIVOT_ROW_ATTR}]`)) {
     node.remove();
   }
@@ -593,15 +665,8 @@ function fillPivotLayer(layer: HTMLElement, cases: PivotCase[], meta: MetaResult
   cases.forEach((entry, index) => {
     const row = layer.children[index];
     if (!(row instanceof HTMLElement)) return;
+    fillPivotRow(row, entry, meta.records[entry.vuln], indexes);
     ensureRowColumnCells(row, meta.records, meta.cves, meta.state);
-    fillPivotRow(
-      row,
-      entry,
-      meta.records[entry.vuln],
-      meta.cves[entry.vuln] || "",
-      indexes,
-      meta.state
-    );
   });
 }
 
@@ -634,7 +699,13 @@ function applyPivotView(): void {
     teardownPivotView();
     return;
   }
-  const { cases, state } = views[activePivot];
+  // The inbox scan pages are messages, not case pages. A read receipt can
+  // remove the last row while the user is on the final case page.
+  const { cases: all, state } = views[activePivot];
+  const pages = Math.ceil(all.length / REPORT_PAGE_SIZE);
+  pivotPage = Math.min(pivotPage, Math.max(0, pages - 1));
+  const start = pivotPage * REPORT_PAGE_SIZE;
+  const cases = pages > 1 ? all.slice(start, start + REPORT_PAGE_SIZE) : all;
   const key = `${activePivot}:${cases.length ? cases.map(entry => entry.vuln).join(",") : state}`;
   let layer = grid.querySelector<HTMLElement>(PIVOT_LAYER_SELECTOR);
   if (!layer || renderedKey !== key || layer.childElementCount !== cases.length) {
@@ -666,14 +737,21 @@ function applyPivotView(): void {
     } else {
       layer.setAttribute("role", "status");
       layer.style.lineHeight = `${renderedRowHeight}px`;
-      layer.textContent = state !== "ready" ? chipTitle(activePivot)
-        : activePivot === "Unread" ? "No unread MSRC replies." : "No cases waiting for MSRC.";
     }
     renderedKey = key;
     grid.appendChild(layer);
   }
+  if (!cases.length) {
+    layer.textContent = state !== "ready" || views[activePivot].progress ? chipTitle(activePivot)
+      : activePivot === "Unread" ? "No unread MSRC replies." : "No cases waiting for MSRC.";
+  }
+  visibleCases = cases;
   layoutPivotLayer(layer, grid, cases.length);
   for (const row of nativeRows()) row.style.display = "none";
+  renderPager(grid, activePivot, pivotPage, pages, (page) => {
+    pivotPage = page;
+    applyPivotView();
+  });
   fillPivotLayer(layer, cases, metaSnapshot());
   void refreshMetadata();
 }
@@ -746,14 +824,16 @@ function renderExternalColumns(meta: MetaResult): void {
 
 function syncExternalIds(): void {
   if (!extensionAlive()) return;
-  gridIds.clear();
+  gridTitles.clear();
   const links = document.querySelectorAll<HTMLAnchorElement>('a[href*="/report/vulnerability/VULN-"]');
   for (const link of links) {
     if (link.closest(`[${PIVOT_ROW_ATTR}]`)) continue;
     const id = link.pathname.split("/").pop();
-    if (id) gridIds.add(id);
+    if (!id || gridTitles.get(id)) continue;
+    const titleCell = link.closest('[data-automation-key="summary"]');
+    gridTitles.set(id, titleCell ? link.title.trim() || link.textContent?.trim() || "" : "");
   }
-  if (!gridIds.size) return;
+  if (!gridTitles.size) return;
   renderExternalColumns(metaSnapshot());
   if (activePivot) applyPivotView();
   else void refreshMetadata();
@@ -792,6 +872,7 @@ function paintChips(pivots = findPivotButtons()): void {
       chip.dataset.msrcHelperOwner = CHIP_OWNER;
       chip.addEventListener("click", () => {
         activePivot = activePivot === name ? null : name;
+        pivotPage = 0;
         paintChips();
         applyPivotView();
         if (activePivot === "Unread") void syncPivot("Unread", true);
@@ -799,9 +880,17 @@ function paintChips(pivots = findPivotButtons()): void {
     }
     if (anchor.nextElementSibling !== chip) anchor.after(chip);
     anchor = chip;
-    const { cases, state } = views[name];
-    const value = state === "ready" ? cases.length : state === "auth_required" ? "sign in"
-      : state === "error" ? "!" : "…";
+    const { cases, state, progress, waitingForSession } = views[name];
+    let value: string | number;
+    if (waitingForSession) value = "auth";
+    else if (state === "auth_required") value = "sign in";
+    else if (state === "error") value = progress ? `${cases.length}+ · !` : "!";
+    else if (progress) {
+      const { scanned, total } = progress;
+      const position = total ? `${Math.min(99, Math.floor(100 * scanned / total))}%` : `${scanned} scanned`;
+      value = `${cases.length}+ · ${position}`;
+    } else if (state === "ready") value = cases.length;
+    else value = name === "Unread" ? "loading" : "…";
     const label = `${name}(${value})`;
     if (chip.textContent !== label) chip.textContent = label;
     chip.className = activePivot === name && selectedClass ? selectedClass : template.className;
@@ -834,6 +923,9 @@ let listRefresh: (() => void) | null = null;
 function updatePivot(name: Pivot, response: PivotResponse): void {
   const view = views[name];
   view.state = normalizeConsumerState(response.state) ?? "error";
+  // A pending getUnread response means the worker lacks a live identity.
+  // It has not started a page request yet.
+  view.waitingForSession = name === "Unread" && view.state === "pending";
   view.error = view.state === "error" ? response.error || "portal unavailable" : "";
   if (view.state !== "error" || response.cachedAt) {
     // Unread arrives newest first. Waiting shows the longest wait first.
@@ -842,6 +934,7 @@ function updatePivot(name: Pivot, response: PivotResponse): void {
       ? { vuln: entry.vuln, createdOn: entry.waitedSince } : entry);
     if (name === "Waiting") view.cases.sort((a, b) => Date.parse(a.createdOn) - Date.parse(b.createdOn));
     view.cachedAt = response.cachedAt ?? 0;
+    view.progress = response.progress;
   }
   if (name === "Waiting") {
     chipDebug.lastState = view.state;
@@ -854,13 +947,21 @@ function updatePivot(name: Pivot, response: PivotResponse): void {
   }
   paintChips();
   if (activePivot === name) applyPivotView();
+  else if (!activePivot && name === "Unread" && view.state === "ready" && !view.progress) {
+    for (let i = 0; i < Math.min(view.cases.length, REPORT_PAGE_SIZE); i++) {
+      if (!metaCheckedAt.has(view.cases[i].vuln)) {
+        void refreshMetadata();
+        break;
+      }
+    }
+  }
 }
 
 // Keep retries independent: a slow inbox scan must not block Waiting/CVEs.
 async function syncPivot(name: Pivot, force = false): Promise<void> {
   const view = views[name];
   if (!extensionAlive() || view.inflight || view.blocked || view.retry.isPending()) return;
-  if (!force && view.state === "ready" && Date.now() - view.cachedAt < PIVOT_FRESH_MS) return;
+  if (!force && !view.progress && view.state === "ready" && Date.now() - view.cachedAt < PIVOT_FRESH_MS) return;
   const epoch = contentEpoch;
   view.inflight = true;
   if (name === "Waiting") chipDebug.syncs++;
@@ -877,19 +978,26 @@ async function syncPivot(name: Pivot, force = false): Promise<void> {
         if (cached.state === "ready" && (cached.ageMs ?? Infinity) < PIVOT_FRESH_MS) return;
       }
     }
-    if (!isUiAvailable() || !findPivotButtons().length) return;
     const type = name === "Waiting" ? "getAwaiting" : "getUnread";
-    const response: PivotResponse = await chrome.runtime.sendMessage({ type });
-    if (epoch !== contentEpoch || !extensionAlive()) return;
-    if (!response) throw new Error(`empty ${name} response`);
-    updatePivot(name, response);
-    if (view.state === "ready") {
-      view.retry.cancel();
-    } else if (view.state === "auth_required" || response.retryable === false) {
-      view.blocked = true;
-      view.retry.cancel();
-    } else {
-      view.retry.schedule(parseRetryHints(response));
+    // Paint each completed page. Never hold a single runtime message open
+    // for the full history, or keep pulling old pages from a hidden tab.
+    while (isUiAvailable() && document.getElementById(PIVOT_IDS[name])) {
+      const response: PivotResponse = await chrome.runtime.sendMessage({
+        type, displayed: view.progress?.scanned,
+      });
+      if (epoch !== contentEpoch || !extensionAlive()) return;
+      if (!response) throw new Error(`empty ${name} response`);
+      updatePivot(name, response);
+      if (view.state === "ready") {
+        view.retry.cancel();
+        if (view.progress) continue;
+      } else if (view.state === "auth_required" || response.retryable === false) {
+        view.blocked = true;
+        view.retry.cancel();
+      } else {
+        view.retry.schedule(parseRetryHints(response));
+      }
+      break;
     }
   } catch (error) {
     if (epoch !== contentEpoch || !extensionAlive()) return;
@@ -911,7 +1019,9 @@ function resetContentAuthRecovery(clearData: boolean): void {
     view.retry.cancel();
     view.blocked = view.inflight = false;
     view.cachedAt = 0;
+    view.waitingForSession = false;
     if (clearData) {
+      view.progress = undefined;
       view.cases = [];
       view.state = "pending";
       view.error = "";
@@ -921,7 +1031,7 @@ function resetContentAuthRecovery(clearData: boolean): void {
 
   metaCache = {};
   cveCache = {};
-  gridIds.clear();
+  gridTitles.clear();
   activePivot = null;
   teardownPivotView();
   renderExternalColumns(metaSnapshot());
@@ -1084,7 +1194,7 @@ function sizeNativeColumns(): void {
   );
 }
 
-const HELPER_SELECTOR = `${PIVOT_SELECTOR},[${EXT_CELL_ATTR}],[${PIVOT_ROW_ATTR}],${PIVOT_LAYER_SELECTOR}`;
+const HELPER_SELECTOR = `${PIVOT_SELECTOR},[${EXT_CELL_ATTR}],[${PIVOT_ROW_ATTR}],${PIVOT_LAYER_SELECTOR},${PAGER_SELECTOR}`;
 
 function mutationCameFromHelper(records: MutationRecord[]): boolean {
   for (const record of records) {
@@ -1166,6 +1276,9 @@ function mountListTools(): void {
   window.addEventListener("pageshow", event => { if (event.persisted) resumeRecovery(); });
   window.addEventListener("offline", pauseRecovery);
   window.addEventListener("msrc-helper-refresh", resumeRecovery);
+  window.addEventListener("msrc-helper-list-loaded", () => {
+    if (activePivot || gridTitles.size) void refreshMetadata(undefined, true);
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") resumeRecovery();
     else pauseRecovery();
@@ -1173,7 +1286,7 @@ function mountListTools(): void {
   window.setInterval(() => {
     if (isUiAvailable() && document.getElementById(PIVOT_IDS.Unread)) void syncPivot("Unread", true);
   }, PIVOT_FRESH_MS);
-  if (document.querySelector(`${PIVOT_LAYER_SELECTOR},[${PIVOT_ROW_ATTR}]`)) teardownPivotView();
+  if (document.querySelector(`${PIVOT_LAYER_SELECTOR},[${PIVOT_ROW_ATTR}],${PAGER_SELECTOR}`)) teardownPivotView();
   schedule();
 
   // The portal itself has no "/" binding.
