@@ -9,16 +9,10 @@
 // encrypted cache and renew natively after a browser restart. The cookie
 // value stays in this script and is never sent or stored.
 //
-// On the report list page it adds a "Waiting(N)" pivot chip styled after the
-// portal's own status pivots, showing the global count of cases whose latest
-// thread message is the researcher's own. Clicking it renders those cases
-// into the portal's own grid as native-looking rows. "Ext ID" and "CVE"
-// columns are appended at the end; every portal-owned column keeps its native
-// width and stays drag-resizable. "/" focuses the search box.
-//
-// When the portal session is missing, the chip shows "Waiting(sign in)" and
-// the appended headers explain the auth state instead of silently vanishing.
-// Last-good rows stay visible for the same account.
+// Waiting and Unread share the portal grid, but have independent data and
+// recovery. Waiting tracks the last sender; Unread tracks individual MSRC
+// replies the portal still considers unread. "Ext ID" and "CVE" columns are
+// appended at the end. "/" focuses the search box.
 
 import {
   MSAL_KEY_COOKIE,
@@ -32,10 +26,13 @@ import { proxyTimeoutMs } from "../../lib/portal-transport";
 import { RetryTimer, isUiAvailable, parseRetryHints } from "../../lib/view-recovery";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
-const PIVOT_CHIP_ID = "msrc-helper-waiting-pivot";
+const PIVOTS = ["Waiting", "Unread"] as const;
+type Pivot = typeof PIVOTS[number];
+const PIVOT_IDS = { Waiting: "msrc-helper-waiting-pivot", Unread: "msrc-helper-unread-pivot" };
+const PIVOT_SELECTOR = PIVOTS.map(name => `#${PIVOT_IDS[name]}`).join(",");
 const AUTH_HEARTBEAT_MS = 30_000;
 const AUTH_STATUS_TIMEOUT_MS = 1_500;
-const WAITING_FRESH_MS = 60_000;
+const PIVOT_FRESH_MS = 60_000;
 
 type ConsumerState = "pending" | "ready" | "auth_required" | "error";
 
@@ -159,13 +156,13 @@ function applyConfirmedPortalLogout(): void {
   }
 }
 
-interface WaitingCase {
+interface PivotCase {
   vuln: string;
-  waitedSince: string;
+  createdOn: string;
 }
 
-interface AwaitingResponse {
-  cases?: WaitingCase[];
+interface PivotResponse {
+  cases?: (PivotCase | { vuln: string; waitedSince: string })[];
   cves?: Record<string, string>;
   state?: ConsumerState;
   error?: string;
@@ -336,16 +333,22 @@ function startAuthHeartbeat(): void {
   });
 }
 
-/* ---------------- "Waiting" pivot chip + grid view ---------------- */
+/* ---------------- report pivots and shared grid view ---------------- */
 
-const waitingState = {
-  cases: [] as WaitingCase[], // every case waiting on MSRC, globally
-  active: false, // is the Waiting grid view currently on
-  inflight: false,
-  state: "pending" as ConsumerState,
-  error: "",
-  cachedAt: 0,
-};
+function pivotState(name: Pivot) {
+  return {
+    cases: [] as PivotCase[],
+    inflight: false,
+    blocked: false,
+    state: "pending" as ConsumerState,
+    error: "",
+    cachedAt: 0,
+    retry: new RetryTimer({ onRetry: () => void syncPivot(name, true) }),
+  };
+}
+
+const views = { Waiting: pivotState("Waiting"), Unread: pivotState("Unread") };
+let activePivot: Pivot | null = null;
 
 const chipDebug = {
   syncs: 0,
@@ -355,48 +358,27 @@ const chipDebug = {
   appended: false,
 };
 
-function chipLabel(state: ConsumerState, count: number): string {
-  if (state === "ready") return `Waiting(${count})`;
-  if (state === "auth_required") return "Waiting(sign in)";
-  if (state === "error") return "Waiting(!)";
-  return "Waiting(…)";
-}
-
-function chipTitle(state: ConsumerState, count: number, error: string): string {
+function chipTitle(name: Pivot): string {
+  const { state, cases, error } = views[name];
   if (state === "ready") {
-    return "Cases where your message is the latest one in the thread (all cases, not just this view)";
+    return name === "Waiting"
+      ? "Cases where your message is the latest in the thread, oldest first."
+      : "Cases with unread MSRC replies, newest first. Excludes routine case openings and receipts.";
   }
-  if (state === "auth_required") {
-    return count > 0
-      ? `Sign in to the MSRC portal to refresh. Last known: ${count} waiting case(s).`
-      : "Sign in to the MSRC portal to load waiting cases.";
-  }
-  if (state === "error") {
-    const suffix = count > 0 ? ` Last known: ${count} waiting case(s).` : "";
-    return `MSRC helper: ${error || "portal unavailable"}.${suffix}`;
-  }
-  return count > 0
-    ? `Checking the MSRC portal session… Last known: ${count} waiting case(s).`
-    : "Checking the MSRC portal session…";
+  if (state === "auth_required") return `Sign in to the MSRC portal to load ${name} cases.`;
+  if (state === "pending") return `Checking ${name} cases…`;
+  const suffix = cases.length ? ` Last known: ${cases.length} case(s).` : "";
+  return `MSRC helper: ${error || "portal unavailable"}.${suffix}`;
 }
 
-// The portal renders its status pivots as buttons labeled "Name(count)".
 function findPivotButtons(): HTMLButtonElement[] {
   const pivots = Array.from(document.querySelectorAll("button")).filter(
-    (button) =>
-      button.id !== PIVOT_CHIP_ID && /^\S+\(\d+\)$/.test((button.innerText || "").trim())
+    button => !button.matches(PIVOT_SELECTOR) && /^\S+\s*\(\d+\)$/.test(button.innerText.trim())
   );
   return pivots.length >= 3 ? pivots : [];
 }
 
-function selectedPivotClass(pivots: HTMLButtonElement[]): string | null {
-  const selected = pivots.find(
-    (pivot) => pivot.getAttribute("aria-selected") === "true" || /selected/i.test(pivot.className)
-  );
-  return selected ? selected.className : null;
-}
-
-const WAITING_ROW_ATTR = "data-msrc-helper-row";
+const PIVOT_ROW_ATTR = "data-msrc-helper-row";
 const EXT_CELL_ATTR = "data-msrc-helper-ext";
 // A chip left behind by a previous content-script instance has a dead click
 // listener (its isolated world is gone). Each instance claims the chip with a
@@ -404,7 +386,7 @@ const EXT_CELL_ATTR = "data-msrc-helper-ext";
 const CHIP_OWNER = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 // Enrichment is cached per report id and reused: the grid re-renders often,
-// and the native-id set and the waiting-id set differ, so one global
+// and the native and filtered ID sets differ, so one global
 // "last requested set" would re-fetch on every alternation and block a
 // render that already has all the data it needs.
 const META_TTL_MS = 60_000;
@@ -413,13 +395,11 @@ let metaLastState: ConsumerState = "pending";
 let metaLoading = false;
 let metaChangedWhileLoading = false;
 let metaBlocked = false;
-let waitingBlocked = false;
 let cveCache: Record<string, string> = {};
 let metaCache: Record<string, ReportMeta> = {};
 const metaCheckedAt = new Map<string, number>();
 const gridIds = new Set<string>();
 const metaRetry = new RetryTimer({ onRetry: () => void refreshMetadata() });
-const waitingRetry = new RetryTimer({ onRetry: () => void syncPivotChip(true) });
 
 function metaSnapshot(): MetaResult {
   return { records: metaCache, cves: cveCache, state: metaLastState };
@@ -428,9 +408,9 @@ function metaSnapshot(): MetaResult {
 function paintMetadata(): void {
   const snapshot = metaSnapshot();
   renderExternalColumns(snapshot);
-  if (!waitingState.active) return;
-  const layer = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
-  if (layer) fillWaitingLayer(layer, waitingState.cases, snapshot);
+  if (!activePivot) return;
+  const layer = document.querySelector<HTMLElement>(PIVOT_LAYER_SELECTOR);
+  if (layer) fillPivotLayer(layer, views[activePivot].cases, snapshot);
 }
 
 // Take one snapshot of the current grid and overlay. While a slow request is
@@ -445,8 +425,8 @@ async function refreshMetadata(): Promise<void> {
   // Only subsequent refreshes and retries wait for the tab to be visible.
   if (!navigator.onLine || (metaLastState !== "pending" && !isUiAvailable())) return;
   const ids = new Set(gridIds);
-  if (waitingState.active) {
-    for (const entry of waitingState.cases) ids.add(entry.vuln);
+  if (activePivot) {
+    for (const entry of views[activePivot].cases) ids.add(entry.vuln);
   }
   const cutoff = Date.now() - META_TTL_MS;
   for (const id of ids) {
@@ -501,15 +481,15 @@ function cellIndexByHeader(): Map<string, number> {
   const map = new Map<string, number>();
   const headers = Array.from(document.querySelectorAll('[role="columnheader"], th'));
   headers.forEach((header, index) => {
-    const name = (header.textContent || "").trim().toLowerCase();
+    const name = normalizedHeaderName(header);
     if (name && !map.has(name)) map.set(name, index);
   });
   return map;
 }
 
-function fillWaitingRow(
+function fillPivotRow(
   row: HTMLElement,
-  entry: WaitingCase,
+  entry: PivotCase,
   meta: ReportMeta | undefined,
   cve: string,
   indexes: Map<string, number>,
@@ -522,18 +502,20 @@ function fillWaitingRow(
     const index = indexes.get(headerName);
     if (index !== undefined && cells[index]) cells[index].textContent = text;
   };
-  const link = row.querySelector<HTMLAnchorElement>('a[href*="/VULN-"]');
-  if (link) {
-    link.setAttribute("href", `/report/vulnerability/${entry.vuln}`);
-    link.textContent = meta?.title || entry.vuln;
-  }
+  // The portal has a second, accessible "open report" link at the far
+  // end of the row. Neither link may point to the row we cloned.
+  row.querySelectorAll<HTMLAnchorElement>('a[href*="/VULN-"]').forEach((link, index) => {
+    link.href = `/report/vulnerability/${entry.vuln}`;
+    link.title = meta?.title || entry.vuln;
+    link.textContent = index === 0 ? link.title : `Open ${entry.vuln}`;
+  });
   set("report id", entry.vuln);
   set("status", humanizeEnum(meta?.status || ""));
   set("case number", meta?.ticket || "—");
   set("security impact", humanizeEnum(meta?.impact || ""));
   set("bounty", "—");
-  set("last modified", entry.waitedSince ? new Date(entry.waitedSince).toLocaleDateString() : "—");
-  set("message info", "");
+  set("last modified", entry.createdOn ? new Date(entry.createdOn).toLocaleDateString() : "—");
+  set("message info", activePivot === "Unread" ? "Unread" : "");
   set("status reason", "");
   const extCell = row.querySelector(`[${EXT_CELL_ATTR}="ext-cell"]`) as HTMLElement | null;
   if (extCell) {
@@ -549,50 +531,27 @@ function fillWaitingRow(
   }
 }
 
-const WAITING_LAYER_ATTR = "data-msrc-helper-layer";
-const WAITING_GRID_SELECTOR = '[role="grid"]';
-const WAITING_LAYER_SELECTOR = `[${WAITING_LAYER_ATTR}]`;
-let waitingRenderedKey = "";
-let waitingRenderedRowHeight = 55;
+const PIVOT_LAYER_ATTR = "data-msrc-helper-layer";
+const PIVOT_GRID_SELECTOR = '[role="grid"]';
+const PIVOT_LAYER_SELECTOR = `[${PIVOT_LAYER_ATTR}]`;
+let renderedKey = "";
+let renderedRowHeight = 55;
 
 function nativeRows(): HTMLElement[] {
-  return Array.from(document.querySelectorAll<HTMLElement>(".ms-DetailsRow")).filter(
-    (row) => !row.hasAttribute(WAITING_ROW_ATTR)
-  );
+  return Array.from(document.querySelectorAll<HTMLElement>(`.ms-DetailsRow:not([${PIVOT_ROW_ATTR}])`));
 }
 
-function sortWaitingCases(cases: WaitingCase[]): WaitingCase[] {
-  return [...cases].sort(
-    (a, b) => Date.parse(a.waitedSince) - Date.parse(b.waitedSince)
-  );
-}
-
-function waitingCaseKey(cases: WaitingCase[]): string {
-  return sortWaitingCases(cases)
-    .map((entry) => entry.vuln)
-    .join(",");
-}
-
-function restoreNativeRows(): void {
-  for (const row of nativeRows()) row.style.display = "";
-}
-
-function teardownWaitingView(): void {
-  for (const layer of Array.from(document.querySelectorAll(`[${WAITING_LAYER_ATTR}]`))) {
-    layer.remove();
+function teardownPivotView(): void {
+  for (const node of document.querySelectorAll(`${PIVOT_LAYER_SELECTOR},[${PIVOT_ROW_ATTR}]`)) {
+    node.remove();
   }
-  // A layer left by a build that predates the layer marker still carries the
-  // row marker; remove that too instead of leaving orphan clones behind.
-  for (const row of Array.from(document.querySelectorAll(`[${WAITING_ROW_ATTR}]`))) {
-    row.remove();
-  }
-  const grid = document.querySelector<HTMLElement>(WAITING_GRID_SELECTOR);
+  const grid = document.querySelector<HTMLElement>(PIVOT_GRID_SELECTOR);
   if (grid?.dataset.msrcHelperGridHeight !== undefined) {
     grid.style.height = grid.dataset.msrcHelperGridHeight;
     delete grid.dataset.msrcHelperGridHeight;
   }
-  restoreNativeRows();
-  waitingRenderedKey = "";
+  for (const row of nativeRows()) row.style.display = "";
+  renderedKey = "";
 }
 
 // Appends the two helper cells to any row that does not have them yet. Rows
@@ -629,16 +588,13 @@ function ensureRowColumnCells(
   }
 }
 
-function fillWaitingLayer(layer: HTMLElement, cases: WaitingCase[], meta: MetaResult): void {
+function fillPivotLayer(layer: HTMLElement, cases: PivotCase[], meta: MetaResult): void {
   const indexes = cellIndexByHeader();
-  const rows = Array.from(layer.children).filter(
-    (child): child is HTMLElement => child instanceof HTMLElement
-  );
-  sortWaitingCases(cases).forEach((entry, index) => {
-    const row = rows[index];
-    if (!row) return;
+  cases.forEach((entry, index) => {
+    const row = layer.children[index];
+    if (!(row instanceof HTMLElement)) return;
     ensureRowColumnCells(row, meta.records, meta.cves, meta.state);
-    fillWaitingRow(
+    fillPivotRow(
       row,
       entry,
       meta.records[entry.vuln],
@@ -653,13 +609,14 @@ function fillWaitingLayer(layer: HTMLElement, cases: WaitingCase[], meta: MetaRe
 // position:absolute rows to the grid itself. Their containing block is the
 // positioned DetailsList, which made top:0 land under the header. Keep the
 // overlay inside the grid but start it after the real header.
-function layoutWaitingLayer(layer: HTMLElement, grid: HTMLElement, count: number): void {
+function layoutPivotLayer(layer: HTMLElement, grid: HTMLElement, count: number): void {
   const header = grid.querySelector(".ms-DetailsList-headerWrapper");
   const headerHeight = header instanceof HTMLElement ? header.offsetHeight : 0;
   if (grid.dataset.msrcHelperGridHeight === undefined) {
     grid.dataset.msrcHelperGridHeight = grid.style.height || "";
   }
-  grid.style.height = `${headerHeight + count * waitingRenderedRowHeight}px`;
+  const height = Math.max(1, count) * renderedRowHeight;
+  grid.style.height = `${headerHeight + height}px`;
   // The layer is the containing block for its absolutely positioned rows.
   // Without this the rows anchor to the page's initial containing block and
   // land over the pivot bar.
@@ -668,64 +625,56 @@ function layoutWaitingLayer(layer: HTMLElement, grid: HTMLElement, count: number
   layer.style.top = `${grid.offsetTop + headerHeight}px`;
   layer.style.left = `${grid.offsetLeft}px`;
   layer.style.width = `${grid.offsetWidth}px`;
-  layer.style.height = `${count * waitingRenderedRowHeight}px`;
+  layer.style.height = `${height}px`;
 }
 
-function applyWaitingView(on: boolean): void {
-  const cases = waitingState.cases;
-  const grid = document.querySelector<HTMLElement>(WAITING_GRID_SELECTOR);
-  if (!on || !cases.length || !grid) {
-    teardownWaitingView();
+function applyPivotView(): void {
+  const grid = document.querySelector<HTMLElement>(PIVOT_GRID_SELECTOR);
+  if (!activePivot || !grid) {
+    teardownPivotView();
     return;
   }
-  const caseKey = waitingCaseKey(cases);
-  const layer = document.querySelector<HTMLElement>(WAITING_LAYER_SELECTOR);
-
-  // Fast path: the overlay for exactly this case set is still mounted.
-  if (layer && waitingRenderedKey === caseKey && layer.childElementCount === cases.length) {
-    layoutWaitingLayer(layer, grid, cases.length);
-    for (const row of nativeRows()) row.style.display = "none";
-    fillWaitingLayer(layer, cases, metaSnapshot());
-    void refreshMetadata();
-    return;
+  const { cases, state } = views[activePivot];
+  const key = `${activePivot}:${cases.length ? cases.map(entry => entry.vuln).join(",") : state}`;
+  let layer = grid.querySelector<HTMLElement>(PIVOT_LAYER_SELECTOR);
+  if (!layer || renderedKey !== key || layer.childElementCount !== cases.length) {
+    teardownPivotView();
+    const donor = nativeRows()[0];
+    renderedRowHeight = donor?.offsetHeight || 55;
+    layer = document.createElement("div");
+    layer.setAttribute(PIVOT_LAYER_ATTR, activePivot);
+    if (cases.length) {
+      // Keep widths and links, never the donor's other data, icons or actions.
+      const template = donor?.cloneNode(true) as HTMLElement | undefined;
+      if (!template) return;
+      template.removeAttribute("id");
+      for (const cell of template.querySelectorAll('[role="gridcell"], td')) {
+        if (!cell.querySelector('a[href*="/VULN-"]')) cell.replaceChildren();
+      }
+      for (const [index, entry] of cases.entries()) {
+        const row = template.cloneNode(true) as HTMLElement;
+        row.setAttribute(PIVOT_ROW_ATTR, entry.vuln);
+        row.setAttribute("aria-rowindex", String(index + 2));
+        row.style.position = "absolute";
+        row.style.top = `${index * renderedRowHeight}px`;
+        row.style.left = "0";
+        row.style.width = "100%";
+        row.style.transform = "none";
+        row.style.display = "";
+        layer.appendChild(row);
+      }
+    } else {
+      layer.setAttribute("role", "status");
+      layer.style.lineHeight = `${renderedRowHeight}px`;
+      layer.textContent = state !== "ready" ? chipTitle(activePivot)
+        : activePivot === "Unread" ? "No unread MSRC replies." : "No cases waiting for MSRC.";
+    }
+    renderedKey = key;
+    grid.appendChild(layer);
   }
-
-  // Rebuild: the portal dropped the overlay or the case set changed.
-  teardownWaitingView();
-  const realRows = nativeRows();
-  const template = realRows[0]?.cloneNode(true) as HTMLElement | undefined;
-  if (!template) return;
-  waitingRenderedRowHeight = realRows[0].offsetHeight || 55;
-  const sorted = sortWaitingCases(cases);
-  const meta = metaSnapshot();
-  const built = document.createElement("div");
-  built.setAttribute(WAITING_LAYER_ATTR, "1");
-  sorted.forEach((entry, index) => {
-    const row = template.cloneNode(true) as HTMLElement;
-    row.removeAttribute("id");
-    row.setAttribute(WAITING_ROW_ATTR, entry.vuln);
-    row.style.position = "absolute";
-    row.style.top = `${index * waitingRenderedRowHeight}px`;
-    row.style.left = "0";
-    row.style.width = "100%";
-    row.style.transform = "none";
-    row.style.display = "";
-    ensureRowColumnCells(row, meta.records, meta.cves, meta.state);
-    fillWaitingRow(
-      row,
-      entry,
-      meta.records[entry.vuln],
-      meta.cves[entry.vuln] || "",
-      cellIndexByHeader(),
-      meta.state
-    );
-    built.appendChild(row);
-  });
-  layoutWaitingLayer(built, grid, sorted.length);
-  grid.appendChild(built);
-  for (const row of realRows) row.style.display = "none";
-  waitingRenderedKey = caseKey;
-
+  layoutPivotLayer(layer, grid, cases.length);
+  for (const row of nativeRows()) row.style.display = "none";
+  fillPivotLayer(layer, cases, metaSnapshot());
   void refreshMetadata();
 }
 
@@ -790,7 +739,7 @@ function renderExternalColumns(meta: MetaResult): void {
   // Rows: append the external id and any CVEs parsed out of the thread
   // messages after the last cell, at the same fixed width as their headers.
   for (const row of document.querySelectorAll<HTMLElement>(".ms-DetailsRow, [role='row']")) {
-    if (row.hasAttribute(WAITING_ROW_ATTR)) continue; // injected rows are pre-filled
+    if (row.hasAttribute(PIVOT_ROW_ATTR)) continue; // injected rows are pre-filled
     ensureRowColumnCells(row, meta.records, meta.cves, meta.state);
   }
 }
@@ -800,90 +749,67 @@ function syncExternalIds(): void {
   gridIds.clear();
   const links = document.querySelectorAll<HTMLAnchorElement>('a[href*="/report/vulnerability/VULN-"]');
   for (const link of links) {
-    if (link.closest(`[${WAITING_ROW_ATTR}]`)) continue;
+    if (link.closest(`[${PIVOT_ROW_ATTR}]`)) continue;
     const id = link.pathname.split("/").pop();
     if (id) gridIds.add(id);
   }
   if (!gridIds.size) return;
   renderExternalColumns(metaSnapshot());
-  if (waitingState.active) applyWaitingView(true);
+  if (activePivot) applyPivotView();
   else void refreshMetadata();
 }
 
-// Clone a native pivot button so the chip matches the portal's styling for
-// free, then swap in our label, state, and behavior.
-function buildPivotChip(
-  template: HTMLButtonElement,
-  state: ConsumerState,
-  count: number,
-  selectedClass: string | null,
-  error: string
-): HTMLButtonElement {
-  const chip = template.cloneNode(true) as HTMLButtonElement;
-  chip.removeAttribute("id");
-  chip.id = PIVOT_CHIP_ID;
-  chip.setAttribute("aria-selected", "false");
-  chip.textContent = chipLabel(state, count);
-  chip.title = chipTitle(state, count, error);
-  chip.dataset.msrcHelperChipState = state;
-  chip.dataset.msrcHelperOwner = CHIP_OWNER;
-  chip.addEventListener("click", () => {
-    waitingState.active = !waitingState.active;
-    chip.setAttribute("aria-selected", String(waitingState.active));
-    // mirror the native selected look while pressed
-    if (waitingState.active && selectedClass) chip.className = selectedClass;
-    else chip.className = template.className;
-    applyWaitingView(waitingState.active);
-  });
-  return chip;
-}
-
-let chipInsertTimer = 0;
-
-function scheduleChipInsertRetry(): void {
-  if (chipInsertTimer) window.clearTimeout(chipInsertTimer);
-  chipInsertTimer = window.setTimeout(() => {
-    chipInsertTimer = 0;
-    void syncPivotChip();
-  }, 600);
-}
-
-// Create the chip if missing, or update its count/state in place. Re-resolve
-// the anchor on every call: the SPA re-renders the pivot bar freely, and a
-// template captured before a re-render is detached from the document.
-function ensureChip(
-  count: number,
-  fallbackPivots: HTMLButtonElement[],
-  state: ConsumerState,
-  error: string
-): HTMLButtonElement | null {
-  const pivots = findPivotButtons();
-  const anchorList = pivots.length > 0 ? pivots : fallbackPivots;
-  const anchor = anchorList[anchorList.length - 1];
-  // Clone an unselected pivot: the last pivot can itself be the selected one,
-  // and its selected class must not become the chip's resting style.
-  const template =
-    anchorList.find((pivot) => pivot.getAttribute("aria-selected") !== "true") || anchor;
-
-  const existing = document.getElementById(PIVOT_CHIP_ID) as HTMLButtonElement | null;
-  if (existing?.dataset.msrcHelperOwner === CHIP_OWNER) {
-    const label = chipLabel(state, count);
-    if (existing.textContent !== label) existing.textContent = label;
-    existing.title = chipTitle(state, count, error);
-    existing.dataset.msrcHelperChipState = state;
-    chipDebug.appended = true;
-    return existing;
+function paintChips(pivots = findPivotButtons()): void {
+  if (!pivots.length) return;
+  const selected = pivots.find(p => p.getAttribute("aria-selected") === "true")
+    ?? pivots.find(p => p.dataset.msrcHelperSelected !== undefined);
+  const template = pivots.find(p => p !== selected) ?? pivots[0];
+  const selectedClass = selected?.dataset.msrcHelperSelected ?? selected?.className;
+  // Keep exactly one selected tab without clicking a portal filter. Restore
+  // the native selection before React handles a native tab click.
+  if (selected && selectedClass !== undefined) {
+    if (activePivot) {
+      selected.dataset.msrcHelperSelected = selectedClass;
+      selected.className = template.className;
+      selected.setAttribute("aria-selected", "false");
+    } else if (selected.dataset.msrcHelperSelected !== undefined) {
+      selected.className = selectedClass;
+      selected.setAttribute("aria-selected", "true");
+      delete selected.dataset.msrcHelperSelected;
+    }
   }
-  if (existing) existing.remove(); // dead listener from a previous instance
-  anchor.parentElement?.appendChild(
-    buildPivotChip(template, state, count, selectedPivotClass(anchorList), error)
-  );
-  chipDebug.appended = !!document.getElementById(PIVOT_CHIP_ID);
-  if (!chipDebug.appended) {
-    // anchor was detached mid-render — retry shortly with fresh resolution
-    scheduleChipInsertRetry();
+  let anchor = pivots[pivots.length - 1];
+  for (const name of PIVOTS) {
+    const id = PIVOT_IDS[name];
+    let chip = document.getElementById(id) as HTMLButtonElement | null;
+    if (chip?.dataset.msrcHelperOwner !== CHIP_OWNER) {
+      chip?.remove();
+      chip = template.cloneNode(false) as HTMLButtonElement;
+      chip.id = id;
+      chip.tabIndex = 0;
+      chip.removeAttribute("aria-label");
+      chip.removeAttribute("aria-controls");
+      chip.dataset.msrcHelperOwner = CHIP_OWNER;
+      chip.addEventListener("click", () => {
+        activePivot = activePivot === name ? null : name;
+        paintChips();
+        applyPivotView();
+        if (activePivot === "Unread") void syncPivot("Unread", true);
+      });
+    }
+    if (anchor.nextElementSibling !== chip) anchor.after(chip);
+    anchor = chip;
+    const { cases, state } = views[name];
+    const value = state === "ready" ? cases.length : state === "auth_required" ? "sign in"
+      : state === "error" ? "!" : "…";
+    const label = `${name}(${value})`;
+    if (chip.textContent !== label) chip.textContent = label;
+    chip.className = activePivot === name && selectedClass ? selectedClass : template.className;
+    chip.title = chipTitle(name);
+    chip.dataset.msrcHelperChipState = state;
+    chip.setAttribute("aria-selected", String(activePivot === name));
   }
-  return document.getElementById(PIVOT_CHIP_ID) as HTMLButtonElement | null;
+  chipDebug.appended = true;
 }
 
 // After an extension reload (↻), content scripts in already-open tabs keep
@@ -905,103 +831,101 @@ function extensionAlive(): boolean {
 
 let listRefresh: (() => void) | null = null;
 
-function paintWaiting(pivots: HTMLButtonElement[]): void {
-  const { cases, state, error, active } = waitingState;
-  const chip = ensureChip(cases.length, pivots, state, error);
-  chipDebug.lastState = state;
-  chipDebug.lastError = error || "n/a";
-  chipDebug.lastFetchSize = cases.length;
-  chip?.setAttribute("aria-selected", String(active));
-  if (active) applyWaitingView(true);
+function updatePivot(name: Pivot, response: PivotResponse): void {
+  const view = views[name];
+  view.state = normalizeConsumerState(response.state) ?? "error";
+  view.error = view.state === "error" ? response.error || "portal unavailable" : "";
+  if (view.state !== "error" || response.cachedAt) {
+    // Unread arrives newest first. Waiting shows the longest wait first.
+    const entries = response.cases ?? [];
+    view.cases = entries.map(entry => "waitedSince" in entry
+      ? { vuln: entry.vuln, createdOn: entry.waitedSince } : entry);
+    if (name === "Waiting") view.cases.sort((a, b) => Date.parse(a.createdOn) - Date.parse(b.createdOn));
+    view.cachedAt = response.cachedAt ?? 0;
+  }
+  if (name === "Waiting") {
+    chipDebug.lastState = view.state;
+    chipDebug.lastError = view.error || "n/a";
+    chipDebug.lastFetchSize = view.cases.length;
+    if (response.cves && view.state === "ready") {
+      cveCache = response.cves;
+      paintMetadata();
+    }
+  }
+  paintChips();
+  if (activePivot === name) applyPivotView();
 }
 
-function updateWaiting(response: AwaitingResponse, pivots: HTMLButtonElement[]): void {
-  const state = normalizeConsumerState(response.state) ?? "error";
-  waitingState.state = state;
-  waitingState.error = state === "error" ? response.error || "portal unavailable" : "";
-  if (state !== "error" || response.cases?.length) {
-    waitingState.cases = response.cases ?? [];
-    waitingState.cachedAt = response.cachedAt ?? 0;
-  }
-  if (response.cves && state === "ready") {
-    cveCache = response.cves;
-    renderExternalColumns(metaSnapshot());
-  }
-  paintWaiting(pivots);
-}
-
-// A cached paint does not count as recovery. A scheduled retry must perform
-// the freshness check even if an older cache entry is still within its TTL.
-async function syncPivotChip(retry = false): Promise<void> {
-  if (!extensionAlive() || waitingState.inflight) return;
-  const pivots = findPivotButtons();
-  if (!pivots.length) return;
-  if (waitingBlocked || waitingRetry.isPending()) {
-    paintWaiting(pivots);
-    return;
-  }
+// Keep retries independent: a slow inbox scan must not block Waiting/CVEs.
+async function syncPivot(name: Pivot, force = false): Promise<void> {
+  const view = views[name];
+  if (!extensionAlive() || view.inflight || view.blocked || view.retry.isPending()) return;
+  if (!force && view.state === "ready" && Date.now() - view.cachedAt < PIVOT_FRESH_MS) return;
   const epoch = contentEpoch;
-  waitingState.inflight = true;
-  chipDebug.syncs++;
+  view.inflight = true;
+  if (name === "Waiting") chipDebug.syncs++;
   try {
-    if (!retry) {
-      const cached: AwaitingResponse = await chrome.runtime.sendMessage({ type: "getAwaitingCached" });
+    if (name === "Waiting" && !force) {
+      const cached: PivotResponse = await chrome.runtime.sendMessage({ type: "getAwaitingCached" });
       if (epoch !== contentEpoch || !extensionAlive()) return;
       if (cached) {
-        updateWaiting(cached, pivots);
+        updatePivot(name, cached);
         if (cached.state === "auth_required") {
-          waitingBlocked = true;
+          view.blocked = true;
           return;
         }
-        if (cached.state === "ready" && (cached.ageMs ?? Infinity) < WAITING_FRESH_MS) return;
+        if (cached.state === "ready" && (cached.ageMs ?? Infinity) < PIVOT_FRESH_MS) return;
       }
     }
-    if (!isUiAvailable()) return;
-    const response: AwaitingResponse = await chrome.runtime.sendMessage({ type: "getAwaiting" });
+    if (!isUiAvailable() || !findPivotButtons().length) return;
+    const type = name === "Waiting" ? "getAwaiting" : "getUnread";
+    const response: PivotResponse = await chrome.runtime.sendMessage({ type });
     if (epoch !== contentEpoch || !extensionAlive()) return;
-    if (!response) throw new Error("empty waiting response");
-    updateWaiting(response, pivots);
-    if (waitingState.state === "ready") {
-      waitingRetry.cancel();
-    } else if (waitingState.state === "auth_required" || response.retryable === false) {
-      waitingBlocked = true;
-      waitingRetry.cancel();
+    if (!response) throw new Error(`empty ${name} response`);
+    updatePivot(name, response);
+    if (view.state === "ready") {
+      view.retry.cancel();
+    } else if (view.state === "auth_required" || response.retryable === false) {
+      view.blocked = true;
+      view.retry.cancel();
     } else {
-      waitingRetry.schedule(parseRetryHints(response));
+      view.retry.schedule(parseRetryHints(response));
     }
   } catch (error) {
     if (epoch !== contentEpoch || !extensionAlive()) return;
-    waitingRetry.schedule();
-    updateWaiting({ state: "error", error: String(error) }, pivots);
+    view.retry.schedule();
+    updatePivot(name, { state: "error", error: String(error) });
   } finally {
-    if (epoch === contentEpoch) waitingState.inflight = false;
+    if (epoch === contentEpoch) view.inflight = false;
   }
 }
 
 function resetContentAuthRecovery(clearData: boolean): void {
   contentEpoch++;
   metaRetry.cancel();
-  waitingRetry.cancel();
   metaLoading = false;
   metaBlocked = false;
-  waitingBlocked = false;
-  waitingState.inflight = false;
   metaLastState = "pending";
   metaCheckedAt.clear();
+  for (const view of Object.values(views)) {
+    view.retry.cancel();
+    view.blocked = view.inflight = false;
+    view.cachedAt = 0;
+    if (clearData) {
+      view.cases = [];
+      view.state = "pending";
+      view.error = "";
+    }
+  }
   if (!clearData) return;
 
   metaCache = {};
   cveCache = {};
   gridIds.clear();
-  waitingState.cases = [];
-  waitingState.active = false;
-  waitingState.cachedAt = 0;
-  waitingState.state = "pending";
-  waitingState.error = "";
-  teardownWaitingView();
+  activePivot = null;
+  teardownPivotView();
   renderExternalColumns(metaSnapshot());
-  const pivots = findPivotButtons();
-  if (pivots.length) paintWaiting(pivots);
+  paintChips();
 }
 
 /* ---------------- API proxy relay ---------------- */
@@ -1058,7 +982,8 @@ function handleApiGet(
 //   dispatchEvent(new CustomEvent("msrc-helper-debug"))
 // then listen for "msrc-helper-debug-reply".
 window.addEventListener("msrc-helper-debug", () => {
-  const chip = document.getElementById(PIVOT_CHIP_ID) as HTMLButtonElement | null;
+  const chip = document.getElementById(PIVOT_IDS.Waiting);
+  const waitingState = views.Waiting;
   window.dispatchEvent(
     new CustomEvent("msrc-helper-debug-reply", {
       detail: {
@@ -1070,7 +995,7 @@ window.addEventListener("msrc-helper-debug", () => {
           inDom: !!chip,
           pivots: findPivotButtons().length,
           waitingCount: waitingState.cases.length,
-          active: waitingState.active,
+          active: activePivot === "Waiting",
         },
         meta: { state: metaLastState },
       },
@@ -1115,7 +1040,7 @@ function styleCell(cell: HTMLElement, px: number): void {
 function sizeColumn(headers: HTMLElement[], index: number, px: number): void {
   styleCell(headers[index], px);
   for (const row of document.querySelectorAll(".ms-DetailsRow")) {
-    if (row.hasAttribute(WAITING_ROW_ATTR)) continue;
+    if (row.hasAttribute(PIVOT_ROW_ATTR)) continue;
     const cells = row.querySelectorAll('[role="gridcell"], td, [class*="-cell"]');
     const cell = cells[index] as HTMLElement | undefined;
     if (cell && !cell.hasAttribute(SIZED_ATTR)) styleCell(cell, px);
@@ -1159,7 +1084,7 @@ function sizeNativeColumns(): void {
   );
 }
 
-const HELPER_SELECTOR = `#${PIVOT_CHIP_ID},[${EXT_CELL_ATTR}],[${WAITING_ROW_ATTR}],[${WAITING_LAYER_ATTR}]`;
+const HELPER_SELECTOR = `${PIVOT_SELECTOR},[${EXT_CELL_ATTR}],[${PIVOT_ROW_ATTR}],${PIVOT_LAYER_SELECTOR}`;
 
 function mutationCameFromHelper(records: MutationRecord[]): boolean {
   for (const record of records) {
@@ -1181,15 +1106,39 @@ function mutationCameFromHelper(records: MutationRecord[]): boolean {
 
 function mountListTools(): void {
   let timer = 0;
+  let checkReadState = false;
   const schedule = () => {
     window.clearTimeout(timer);
     timer = window.setTimeout(() => {
-      void syncPivotChip();
+      if (!extensionAlive()) return;
+      const buttons = findPivotButtons();
+      if (buttons.length) {
+        paintChips(buttons);
+        void syncPivot("Waiting");
+        void syncPivot("Unread", checkReadState);
+        checkReadState = false;
+      } else {
+        checkReadState = true;
+        if (activePivot) {
+          activePivot = null;
+          teardownPivotView();
+        }
+      }
       syncExternalIds();
       sizeNativeColumns();
     }, 600);
   };
   listRefresh = schedule;
+  // A native status tab always exits either helper view before React
+  // re-renders the grid, including reselecting the current native tab.
+  document.addEventListener("click", event => {
+    if (!activePivot || !(event.target instanceof Element)) return;
+    const button = event.target.closest("button");
+    if (!button || !findPivotButtons().includes(button)) return;
+    activePivot = null;
+    teardownPivotView();
+    paintChips();
+  }, true);
   // The SPA re-renders freely; every portal structural change re-syncs. Our
   // own appended headers/cells/rows must not schedule the sync that then
   // tears those same nodes down again.
@@ -1201,40 +1150,30 @@ function mountListTools(): void {
   });
   const resumeRecovery = (): void => {
     metaRetry.resume();
-    waitingRetry.resume();
+    for (const view of Object.values(views)) view.retry.resume();
+    checkReadState = true;
+    schedule();
   };
-  // Coming back to the tab is the natural moment to refresh the count after
-  // sleep or a portal-side token renewal.
-  window.addEventListener("focus", () => {
-    resumeRecovery();
-    schedule();
-  });
-  window.addEventListener("online", () => {
-    resumeRecovery();
-    schedule();
-  });
-  window.addEventListener("offline", () => {
+  const pauseRecovery = (): void => {
     metaRetry.pause();
-    waitingRetry.pause();
-  });
-  window.addEventListener("msrc-helper-refresh", () => {
-    resumeRecovery();
-    schedule();
-  });
+    for (const view of Object.values(views)) view.retry.pause();
+  };
+  // The portal owns read receipts. Recheck on returning from a thread
+  // even when no new message arrived and the Waiting cache is fresh.
+  window.addEventListener("focus", resumeRecovery);
+  window.addEventListener("online", resumeRecovery);
+  window.addEventListener("popstate", resumeRecovery);
+  window.addEventListener("pageshow", event => { if (event.persisted) resumeRecovery(); });
+  window.addEventListener("offline", pauseRecovery);
+  window.addEventListener("msrc-helper-refresh", resumeRecovery);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      resumeRecovery();
-      schedule();
-    } else {
-      metaRetry.pause();
-      waitingRetry.pause();
-    }
+    if (document.visibilityState === "visible") resumeRecovery();
+    else pauseRecovery();
   });
-  // A previous instance may have left its Waiting overlay and hidden native
-  // rows behind. Restore the portal's grid before the first sync.
-  if (document.querySelector(`[${WAITING_LAYER_ATTR}],[${WAITING_ROW_ATTR}]`)) {
-    applyWaitingView(false);
-  }
+  window.setInterval(() => {
+    if (isUiAvailable() && document.getElementById(PIVOT_IDS.Unread)) void syncPivot("Unread", true);
+  }, PIVOT_FRESH_MS);
+  if (document.querySelector(`${PIVOT_LAYER_SELECTOR},[${PIVOT_ROW_ATTR}]`)) teardownPivotView();
   schedule();
 
   // The portal itself has no "/" binding.
