@@ -5,6 +5,8 @@
 // rows visible with an explicit notice instead of replacing them with an
 // empty table.
 
+import { RetryTimer, isUiAvailable, parseRetryHints } from "../../lib/view-recovery";
+
 type ConsumerState = "pending" | "ready" | "auth_required" | "error";
 
 interface BoardResponse {
@@ -12,6 +14,14 @@ interface BoardResponse {
   state?: ConsumerState;
   error?: string;
   cachedAt?: number;
+  retryAfterMs?: number;
+  retryable?: boolean;
+}
+
+interface LoadOptions {
+  auto?: boolean;
+  force?: boolean;
+  showLoading?: boolean;
 }
 
 interface BoardReport {
@@ -51,6 +61,14 @@ let lastState: ConsumerState = "pending";
 let lastError = "";
 let lastCachedAt = 0;
 let loading = false;
+let viewEpoch = 0;
+let authRevision = 0;
+let queuedReload = false;
+let queuedReloadShowLoading = false;
+let reloadOnActive = false;
+let permanentBlock = false;
+
+const retry = new RetryTimer({ onRetry: () => requestLoad({ auto: true }) });
 
 function normalizeConsumerState(value: unknown): ConsumerState | null {
   if (value === "pending" || value === "ready" || value === "auth_required" || value === "error") {
@@ -266,32 +284,159 @@ function render(): void {
   else renderBoard(rows);
 }
 
-async function load(): Promise<void> {
-  if (loading) return;
-  loading = true;
-  const meta = document.getElementById("meta") as HTMLElement;
-  meta.className = "meta";
-  meta.textContent = "Loading…";
-  try {
-    const resp = (await chrome.runtime.sendMessage({
-      type: "getBoardData",
-    })) as BoardResponse | undefined;
-    const state = normalizeConsumerState(resp?.state) ?? (resp?.error ? "error" : "ready");
-    lastState = state;
-    lastError = resp?.error || "";
-    lastCachedAt = resp?.cachedAt || 0;
-    if (Array.isArray(resp?.reports)) reports = resp.reports;
-    else if (state === "ready") reports = [];
-    rebuildMonthOptions();
-    render();
-  } catch (e) {
-    // A transport failure is not an empty result: keep the last-good rows.
-    lastState = "error";
-    lastError = String(e);
+function applyResponse(resp: BoardResponse): void {
+  const state = normalizeConsumerState(resp.state) ?? (resp.error ? "error" : "ready");
+  const hints = parseRetryHints(resp);
+  lastState = state;
+  lastError = typeof resp.error === "string" ? resp.error : "";
+  if (state === "ready" || state === "auth_required" || state === "pending") {
+    reports = Array.isArray(resp.reports) ? resp.reports : [];
+  } else if (Array.isArray(resp.reports)) {
+    // A failure may carry same-account cached rows or omit them. Never drop
+    // last-good rows merely because the response is an error or empty.
+    if (resp.reports.length > 0 || reports.length === 0) reports = resp.reports;
+  }
+  if (state === "auth_required" || state === "pending") {
     lastCachedAt = 0;
+  } else if (typeof resp.cachedAt === "number" && Number.isFinite(resp.cachedAt)) {
+    if (state === "ready" || resp.cachedAt > 0 || reports.length === 0) {
+      lastCachedAt = resp.cachedAt;
+    }
+  } else if (state === "ready") {
+    lastCachedAt = 0;
+  }
+  if (state === "ready" || state === "auth_required") {
+    retry.cancel();
+    permanentBlock = false;
+  } else if (state === "pending" || state === "error") {
+    if (hints.retryable === false) {
+      permanentBlock = true;
+      retry.cancel();
+    } else {
+      permanentBlock = false;
+      retry.schedule({ retryAfterMs: hints.retryAfterMs });
+    }
+  }
+}
+
+function applyTransportFailure(message: string): void {
+  // A transport failure is not an empty result: keep last-good rows.
+  lastState = "error";
+  lastError = message || "unknown error";
+  permanentBlock = false;
+  retry.schedule();
+}
+
+function reloadWhenActive(showLoading: boolean): void {
+  queuedReloadShowLoading = queuedReloadShowLoading || showLoading;
+  if (!isUiAvailable()) {
+    reloadOnActive = true;
+    return;
+  }
+  reloadOnActive = false;
+  const show = queuedReloadShowLoading;
+  queuedReloadShowLoading = false;
+  requestLoad({ force: true, showLoading: show });
+}
+
+function finishLoad(): void {
+  loading = false;
+  if (!queuedReload) return;
+  queuedReload = false;
+  const show = queuedReloadShowLoading;
+  queuedReloadShowLoading = false;
+  if (isUiAvailable()) {
+    requestLoad({ force: true, showLoading: show });
+  } else {
+    reloadOnActive = true;
+    if (show) queuedReloadShowLoading = true;
+  }
+}
+
+async function runLoad(options: LoadOptions): Promise<void> {
+  loading = true;
+  const epoch = viewEpoch;
+  const revision = authRevision;
+  const meta = document.getElementById("meta") as HTMLElement | null;
+  if (meta && options.showLoading === true) {
+    meta.className = "meta";
+    meta.textContent = "Loading…";
+  }
+  let response: BoardResponse | null = null;
+  let failure = "";
+  try {
+    const raw = (await chrome.runtime.sendMessage({
+      type: "getBoardData",
+    })) as unknown;
+    if (typeof raw !== "object" || raw === null) throw new Error("empty response");
+    response = raw as unknown as BoardResponse;
+  } catch (e) {
+    failure = e instanceof Error ? e.message : String(e);
+  }
+  if (epoch === viewEpoch && revision === authRevision) {
+    if (response) {
+      applyResponse(response);
+      rebuildMonthOptions();
+    } else {
+      applyTransportFailure(failure);
+    }
     render();
-  } finally {
-    loading = false;
+  }
+  finishLoad();
+}
+
+function requestLoad(options: LoadOptions = {}): void {
+  const auto = options.auto === true;
+  const force = options.force === true;
+  if (auto && (!isUiAvailable() || permanentBlock)) return;
+  if (force) {
+    retry.cancel();
+    permanentBlock = false;
+  }
+  if (loading) {
+    if (!auto) {
+      queuedReload = true;
+      if (options.showLoading === true) queuedReloadShowLoading = true;
+    }
+    return;
+  }
+  if (!force && auto && permanentBlock) return;
+  if (!auto && !force && permanentBlock) return;
+  void runLoad(options);
+}
+
+function clearAccountBoundary(): void {
+  viewEpoch++;
+  authRevision++;
+  retry.cancel();
+  permanentBlock = false;
+  reports = [];
+  lastState = "pending";
+  lastError = "";
+  lastCachedAt = 0;
+  rebuildMonthOptions();
+  render();
+  queuedReload = true;
+  queuedReloadShowLoading = false;
+  if (!loading) {
+    queuedReload = false;
+    reloadWhenActive(false);
+  }
+}
+
+function handleAuthChanged(clearData: boolean): void {
+  if (clearData) {
+    clearAccountBoundary();
+    return;
+  }
+  authRevision++;
+  retry.cancel();
+  permanentBlock = false;
+  queuedReload = true;
+  queuedReloadShowLoading = false;
+  if (!loading) {
+    queuedReload = false;
+    reloadWhenActive(false);
   }
 }
 
@@ -315,20 +460,28 @@ document.addEventListener("DOMContentLoaded", () => {
   (document.getElementById("month") as HTMLSelectElement).addEventListener("change", render);
   (document.getElementById("group") as HTMLSelectElement).addEventListener("change", render);
   (document.getElementById("search") as HTMLInputElement).addEventListener("input", render);
-  const refreshIfStale = (): void => {
-    if (lastState !== "ready") void load();
+  const resumeView = (): void => {
+    retry.resume();
+    if (reloadOnActive && isUiAvailable()) {
+      reloadOnActive = false;
+      const show = queuedReloadShowLoading;
+      queuedReloadShowLoading = false;
+      requestLoad({ force: true, showLoading: show });
+    }
   };
-  window.addEventListener("focus", refreshIfStale);
-  window.addEventListener("online", refreshIfStale);
+  window.addEventListener("focus", resumeView);
+  window.addEventListener("online", resumeView);
+  window.addEventListener("offline", () => retry.pause());
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refreshIfStale();
+    if (document.visibilityState === "visible") resumeView();
+    else retry.pause();
   });
   chrome.runtime.onMessage.addListener((msg, sender) => {
     if (sender.id !== chrome.runtime.id) return false;
-    if (msg?.type === "authStateChanged" && lastState !== "ready") void load();
+    if (msg?.type === "authStateChanged") handleAuthChanged(msg.clearData === true);
     return false;
   });
-  void load();
+  requestLoad({ showLoading: true });
 });
 
 export {};
