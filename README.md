@@ -48,7 +48,9 @@ npm ci
 npm run build
 ```
 
-Load `dist/` as an unpacked extension. A local build keeps the version in `manifest.json` (`0.1.0`). The runner rewrites that field before it packs the release zip.
+Load `dist/` as an unpacked extension. Local builds use the highest `vMAJOR.MINOR.BUILD` release tag in the current commit's history, falling back to `manifest.json` when no tag is available. Fetch release tags from GitHub before rebuilding. CI passes its run version as `MSRC_EXT_VERSION` without editing the source manifest.
+
+Chrome's **Reload** button reads the local folder again; it does not download a release or rebuild the extension. Rebuild `dist/` (or replace the unpacked files with the new release), reload the extension, then refresh open portal tabs.
 
 ## Privacy
 

@@ -40,9 +40,10 @@ jobs:
           PACKAGE_VERSION="${{ env.VERSION_MAJOR }}.${{ env.VERSION_MINOR }}.${BUILD_NUMBER}"
           echo "version=${PACKAGE_VERSION}" >> "$GITHUB_OUTPUT"
           echo "Generated version: ${PACKAGE_VERSION}"
-          node -e "const fs=require('fs'); const p='manifest.json'; const m=JSON.parse(fs.readFileSync(p,'utf8')); m.version=process.argv[1]; fs.writeFileSync(p, JSON.stringify(m,null,2)+'\n');" "$PACKAGE_VERSION"
 
       - name: build
+        env:
+          MSRC_EXT_VERSION: ${{ steps.version.outputs.version }}
         run: npm run build
 
       - name: package

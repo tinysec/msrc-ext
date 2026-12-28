@@ -1,7 +1,33 @@
 
-const webpack = require('webpack');
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+const webpack = require("webpack");
 
-const path = require("path");
+function isReleaseVersion(version) {
+  return /^\d+\.\d+\.\d+$/.test(version) && version !== "0.0.0" &&
+    version.split(".").every(part => String(Number(part)) === part && Number(part) <= 65535);
+}
+
+function extensionVersion(fallback) {
+  const supplied = process.env.MSRC_EXT_VERSION;
+  if (supplied !== undefined) {
+    if (!isReleaseVersion(supplied)) throw new Error("Invalid MSRC_EXT_VERSION");
+    return supplied;
+  }
+
+  // Only consider releases in this checkout's history. A source archive
+  // or a shallow clone without release tags still builds offline.
+  if (!fs.existsSync(path.join(__dirname, ".git"))) return fallback;
+  const tags = spawnSync("git", ["tag", "--merged", "HEAD", "--sort=-version:refname", "--list", "v*.*.*"], {
+    cwd: __dirname,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (tags.status !== 0) return fallback;
+  const release = tags.stdout.split(/\r?\n/).find(tag => isReleaseVersion(tag.slice(1)));
+  return release ? release.slice(1) : fallback;
+}
 
 
 var config = {
@@ -71,25 +97,25 @@ var config = {
         "minimizer" : []
     },
 
-    "plugins" : [
-        new (class {
+    plugins: [{
       apply(compiler) {
- compiler.hooks.emit.tap("copy-static", (compilation) => {
-          const fs = require("fs");
-          const addFile = (abs, rel) => {
-            compilation.assets[rel] = {
-              source: () => fs.readFileSync(abs),
-              size: () => fs.statSync(abs).size,
-            };
-          };
-          addFile(path.join(__dirname, "manifest.json"), "manifest.json");
-          addFile(path.join(__dirname, "src/entry/popup/popup.html"), "popup.html");
-          addFile(path.join(__dirname, "src/entry/board/board.html"), "board.html");
+        compiler.hooks.thisCompilation.tap("copy-static", compilation => {
+          compilation.hooks.processAssets.tap({
+            name: "copy-static",
+            stage: webpack.Compilation.PROCESS_ASSETS_STAGE_ADDITIONAL,
+          }, () => {
+            const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "manifest.json"), "utf8"));
+            manifest.version = extensionVersion(manifest.version);
+            compilation.emitAsset("manifest.json",
+              new webpack.sources.RawSource(JSON.stringify(manifest, null, 2) + "\n"));
+            for (const page of ["popup", "board"]) {
+              const html = fs.readFileSync(path.join(__dirname, "src/entry", page, `${page}.html`));
+              compilation.emitAsset(`${page}.html`, new webpack.sources.RawSource(html));
+            }
+          });
         });
       }
-    })(),
-
-    ]
+    }]
 }
 
 module.exports = config
