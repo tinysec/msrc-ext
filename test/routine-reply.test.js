@@ -42,6 +42,18 @@ test("full auto-open boilerplate is routine unless a response is required", () =
   assert.equal(isRoutineReply(CASE_OPEN_BODY, true), false);
 });
 
+test("an opening notice may end at the MSRC Case label, without a visible number", () => {
+  const notice = "Thank you for contacting the Microsoft Security Response Center (MSRC). I've opened a case for this issue:\nMSRC Case";
+  assert.equal(isRoutineReply(notice, false), true);
+  assert.equal(isRoutineReply(notice.replace("\n", "\r\n\r\n"), false), true);
+  assert.equal(isRoutineReply(notice.replace("I've", "I&#8217;ve")
+    .replace("\nMSRC Case", "<br><a href='https://example.test/report'>MSRC&nbsp;Case</a>"), false), true);
+  assert.equal(isRoutineReply(CASE_OPEN_BODY.replace("MSRC Case&nbsp;24680  |  17", "MSRC Case"), false), true);
+  assert.equal(isRoutineReply("MSRC Case", false), false);
+  assert.equal(isRoutineReply(`${notice}\nCan you confirm the affected version?`, false), false);
+  assert.equal(isRoutineReply(`${notice}\nAssigned CVE-2026-10001.`, false), false);
+});
+
 test("full receipt boilerplate is routine unless a response is required", () => {
   assert.equal(isRoutineReply(RECEIPT_BODY, false), true);
   assert.equal(isRoutineReply(RECEIPT_BODY, true), false);

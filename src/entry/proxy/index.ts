@@ -34,12 +34,14 @@ import { executeAuthenticatedRead, ExecuteResult } from "../../lib/authorized-re
 import {
   AUTH_RETRY_WAIT_MS,
   TOKEN_WAIT_MS,
+  isGraphqlUrl,
   parseXhrResponse,
   responseRetryAfterMs,
   xhrTimeoutMs,
 } from "../../lib/portal-transport";
 import { isSafeReadRequest } from "../../lib/safe-read";
 import { isRecord } from "../../lib/validate";
+import { NativeReportIndex } from "../../lib/report-metadata";
 
 const API_ORIGIN = "https://api.msrc.microsoft.com/";
 
@@ -84,7 +86,51 @@ function readSessionToken(): { token: string; expiresAt: number; account: string
 
 const tokenStore = new TokenStore(runtime, readSessionToken);
 
-function rememberAuthorization(url: string, header: string | null): void {
+const nativeReports = new NativeReportIndex();
+const onReportList = () => /^\/report\/vulnerability\/?$/i.test(location.pathname);
+
+// Only observe the portal's own authenticated list responses. Never retain a
+// response, credentials, or the rest of a report in the index.
+function observeList(xhr: XMLHttpRequest, account: string): void {
+  xhr.addEventListener("loadend", () => {
+    if (xhr.status !== 200 || !isGraphqlUrl(xhr.responseURL) || !onReportList() ||
+        tokenStore.usable()?.account !== account) return;
+    let body: unknown = xhr.response;
+    if (typeof body === "string") {
+      if (!body.includes('"vulnerabilityReports"')) return;
+      try {
+        body = JSON.parse(body);
+      } catch {
+        return; // normal lookup handles missing or malformed native data
+      }
+    }
+    if (nativeReports.add(account, body, Date.now())) {
+      window.dispatchEvent(new Event("msrc-helper-list-loaded"));
+    }
+  }, { once: true });
+}
+
+// Reply synchronously for just the requested grid rows. Do not broadcast
+// the portal's entire report list when a native page arrives.
+window.addEventListener("msrc-helper-list-read", (event) => {
+  const request: unknown = (event as CustomEvent).detail;
+  if (!onReportList() || !isRecord(request) || !Array.isArray(request.ids) ||
+      typeof request.nonce !== "string") return;
+  const account = tokenStore.usable()?.account;
+  if (!account) return;
+  const records = Object.create(null);
+  for (const id of request.ids) {
+    if (typeof id !== "string") continue;
+    const row = nativeReports.get(account, id);
+    if (row) records[id] = row;
+  }
+  window.dispatchEvent(new CustomEvent(`msrc-helper-list-reply-${request.nonce}`, {
+    detail: { account, records },
+  }));
+});
+window.addEventListener("msrc-helper-list-clear", () => nativeReports.bind(null));
+
+function rememberAuthorization(url: string, header: string | null, xhr?: XMLHttpRequest): void {
   if (!header || !url.startsWith(API_ORIGIN)) return;
   const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
   if (!match) return;
@@ -94,6 +140,10 @@ function rememberAuthorization(url: string, header: string | null): void {
   if (identity.expiresAt !== 0 && identity.expiresAt <= Date.now() + TOKEN_SKEW_MS) return;
   const changed = tokenStore.evidence()?.token !== token;
   tokenStore.remember(token, identity.expiresAt, identity.account);
+  nativeReports.bind(identity.account);
+  if (xhr && identity.account && onReportList() && isGraphqlUrl(url)) {
+    observeList(xhr, identity.account);
+  }
   if (changed) {
     try {
       // Secretless notification only. The token stays in memory; the
@@ -137,7 +187,7 @@ function installTokenCapture(): void {
   ): void {
     try {
       if (!proxyXhrs.has(this) && name.toLowerCase() === "authorization") {
-        rememberAuthorization(xhrUrls.get(this) || "", value);
+        rememberAuthorization(xhrUrls.get(this) || "", value, this);
       }
     } catch {
       // capture is best effort

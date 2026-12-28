@@ -3,6 +3,7 @@
 // worst-case budget.
 
 export const GRAPHQL_API = "https://api.msrc.microsoft.com/portalgraphql/v2.0";
+export const GQL_BATCH = 20;
 
 export const GRAPHQL_XHR_TIMEOUT_MS = 60_000;
 export const DEFAULT_XHR_TIMEOUT_MS = 8_000;

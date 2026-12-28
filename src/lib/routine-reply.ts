@@ -6,7 +6,7 @@ function normalize(text: string): string {
     .replace(/<\/?[a-z][^<>]*>/g, " ")
     .replace(/https?:\/\/[^\s<>]+/g, " url ")
     .replace(/&(?:nbsp|#160|#xa0);/g, " ")
-    .replace(/['’]|&(?:apos|rsquo|#39|#x27);/g, "")
+    .replace(/['’]|&(?:apos|rsquo|#0*39|#0*8217|#x0*27|#x0*2019);/g, "")
     .replace(/follow-?up/g, "follow up")
     .replace(/[\s.,!:;()#|*_–—-]+/g, " ")
     .trim();
@@ -33,7 +33,7 @@ const OPEN_LABELS = OPEN_FOOTER.replace(/ url/g, "");
 
 const CONTACT = /^thank you for contacting (?:the )?(?:microsoft security response center(?: msrc)?|msrc)(?: |$)/;
 const RECEIVED = /^(?:(?:your )?(?:vulnerability report|report|submission|case) (?:has been )?received|(?:(?:we|weve|we have|msrc has) )?received your (?:vulnerability report|report|submission|case))\b/;
-const OPENED = /^(?:(?:(?:i|ive|i have|we|weve|we have|msrc has) )?opened a case|(?:(?:your|a|msrc) )?case(?: \d+)? (?:has been )?opened|opencase)(?: for (?:this issue|your report))?(?: (?:msrc )?case \d+(?: \d+)?)?$/;
+const OPENED = /^(?:(?:(?:i|ive|i have|we|weve|we have|msrc has) )?opened a case|(?:(?:your|a|msrc) )?case(?: \d+)? (?:has been )?opened|opencase)(?: for (?:this issue|your report))?(?: (?:msrc )?case(?: \d+(?: \d+)?)?)?$/;
 
 export function isRoutineReply(body: string, responseRequired: boolean): boolean {
   if (responseRequired || !body) return false;
@@ -51,8 +51,8 @@ export function isRoutineReply(body: string, responseRequired: boolean): boolean
   if (remainder !== unsigned &&
       (!remainder || remainder === RECEIPT_DETAILS || remainder === FULL_RECEIPT)) return true;
 
-  // An opening notice may include an MSRC case number and the researcher's
-  // numeric external ID. Extra wording anywhere else keeps the reply visible.
+  // The portal sometimes renders just the "MSRC Case" link label without
+  // either number. Require the opening sentence and check the entire tail.
   const opening = remainder.replace(/^and /, "");
   const footer = opening.indexOf(" please only respond");
   if (footer < 0) return OPENED.test(opening);
