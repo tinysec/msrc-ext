@@ -540,12 +540,24 @@ function humanizeEnum(value: string): string {
     .join(" ");
 }
 
-function cellIndexByHeader(): Map<string, number> {
+const OPEN_DISPLAY = "data-msrc-helper-open-display";
+
+function preparePivotColumns(grid: HTMLElement): Map<string, number> {
   const map = new Map<string, number>();
-  const headers = Array.from(document.querySelectorAll('[role="columnheader"], th'));
+  const headers = grid.querySelectorAll<HTMLElement>('[role="columnheader"], th');
   headers.forEach((header, index) => {
+    // Ext ID and CVE are cloned from the last native header and can inherit
+    // its openReportButton key. They must stay visible.
+    if (header.hasAttribute(EXT_CELL_ATTR)) return;
     const name = normalizedHeaderName(header);
-    if (name && !map.has(name)) map.set(name, index);
+    if (activePivot === "Unread" &&
+        (header.dataset.itemKey === "openReportButton" || name === "links to individual reports")) {
+      if (!header.hasAttribute(OPEN_DISPLAY)) header.setAttribute(OPEN_DISPLAY, header.style.display);
+      header.style.display = "none";
+      map.set("openReportButton", index);
+    } else if (name && !map.has(name)) {
+      map.set(name, index);
+    }
   });
   return map;
 }
@@ -567,6 +579,16 @@ function fillPivotRow(
   // or partially rendered donor row. It isn't the visible title cell.
   const titleCell = row.querySelector<HTMLElement>('[data-automation-key="summary"]')
     ?? cells[indexes.get("title short description") ?? indexes.get("title") ?? -1];
+  if (activePivot === "Unread") {
+    // Keep the cell in the clone for index alignment, but drop its duplicate
+    // link. The title below remains the single way to open this report.
+    const open = row.querySelector<HTMLElement>('[data-automation-key="openReportButton"]')
+      ?? cells[indexes.get("openReportButton") ?? -1];
+    if (open) {
+      open.style.display = "none";
+      if (open.firstChild) open.replaceChildren();
+    }
+  }
   const href = `/report/vulnerability/${entry.vuln}`;
   let title = meta?.title || gridTitles.get(entry.vuln);
   if (!title) {
@@ -615,6 +637,10 @@ function nativeRows(): HTMLElement[] {
 function teardownPivotView(): void {
   visibleCases = [];
   restorePager();
+  for (const header of document.querySelectorAll<HTMLElement>(`[${OPEN_DISPLAY}]`)) {
+    header.style.display = header.getAttribute(OPEN_DISPLAY) || "";
+    header.removeAttribute(OPEN_DISPLAY);
+  }
   for (const node of document.querySelectorAll(`${PIVOT_LAYER_SELECTOR},[${PIVOT_ROW_ATTR}]`)) {
     node.remove();
   }
@@ -662,7 +688,7 @@ function ensureRowColumnCells(
 }
 
 function fillPivotLayer(layer: HTMLElement, cases: PivotCase[], meta: MetaResult): void {
-  const indexes = cellIndexByHeader();
+  const indexes = preparePivotColumns(layer.parentElement!);
   cases.forEach((entry, index) => {
     const row = layer.children[index];
     if (!(row instanceof HTMLElement)) return;
@@ -804,6 +830,7 @@ function renderExternalColumns(meta: MetaResult): void {
       if (!th) {
         th = donorHeader.cloneNode(true) as HTMLElement;
         th.setAttribute(EXT_CELL_ATTR, marker);
+        th.removeAttribute(OPEN_DISPLAY);
         th.style.display = "";
         th.style.width = px;
         th.style.minWidth = px;
