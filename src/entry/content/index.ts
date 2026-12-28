@@ -26,6 +26,8 @@ import { GQL_BATCH, proxyTimeoutMs } from "../../lib/portal-transport";
 import type { ReportMeta } from "../../lib/report-metadata";
 import { PAGER_SELECTOR, REPORT_PAGE_SIZE, renderPager, restorePager } from "../../lib/report-pager";
 import { RetryTimer, isUiAvailable, parseRetryHints } from "../../lib/view-recovery";
+import { preferServerOrder } from "../../lib/report-order";
+import { ReportLookup } from "./report-lookup";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
 const PIVOTS = ["Waiting", "Unread"] as const;
@@ -351,6 +353,11 @@ function pivotState(name: Pivot) {
 }
 
 const views = { Waiting: pivotState("Waiting"), Unread: pivotState("Unread") };
+const reportLookup = new ReportLookup();
+// Keep the large recovered result set in MAIN; only signal view changes.
+function syncReportRecovery(): void {
+  window.dispatchEvent(new Event("msrc-helper-scan-view"));
+}
 let activePivot: Pivot | null = null;
 let pivotPage = 0;
 let visibleCases: PivotCase[] = [];
@@ -748,6 +755,7 @@ function layoutPivotLayer(layer: HTMLElement, grid: HTMLElement, count: number):
 }
 
 function applyPivotView(): void {
+  syncReportRecovery();
   const grid = document.querySelector<HTMLElement>(PIVOT_GRID_SELECTOR);
   if (!activePivot || !grid) {
     teardownPivotView();
@@ -881,7 +889,7 @@ function syncExternalIds(): void {
   gridTitles.clear();
   const links = document.querySelectorAll<HTMLAnchorElement>('a[href*="/report/vulnerability/VULN-"]');
   for (const link of links) {
-    if (link.closest(`[${PIVOT_ROW_ATTR}]`)) continue;
+    if (link.closest(`[${PIVOT_ROW_ATTR}], [data-msrc-helper-lookup], [data-msrc-helper-recovery]`)) continue;
     const id = link.pathname.split("/").pop();
     if (!id || gridTitles.get(id)) continue;
     const titleCell = link.closest('[data-automation-key="summary"]');
@@ -1084,6 +1092,8 @@ function resetContentAuthRecovery(clearData: boolean): void {
   }
   if (!clearData) return;
 
+  reportLookup.reset();
+  window.dispatchEvent(new Event("msrc-helper-list-clear"));
   metaCache = {};
   cveCache = {};
   gridTitles.clear();
@@ -1213,7 +1223,7 @@ function sizeColumn(headers: HTMLElement[], index: number, px: number): void {
 }
 
 function sizeNativeColumns(): void {
-  const headers = Array.from(document.querySelectorAll('[role="columnheader"], th')) as HTMLElement[];
+  const headers = Array.from(document.querySelectorAll<HTMLElement>('[role="columnheader"], th'));
   if (headers.length === 0) return;
   const fingerprint =
     headers.map(normalizedHeaderName).join("|") +
@@ -1249,7 +1259,7 @@ function sizeNativeColumns(): void {
   );
 }
 
-const HELPER_SELECTOR = `${PIVOT_SELECTOR},[${EXT_CELL_ATTR}],[${PIVOT_ROW_ATTR}],${PIVOT_LAYER_SELECTOR},${PAGER_SELECTOR}`;
+const HELPER_SELECTOR = `${PIVOT_SELECTOR},[${EXT_CELL_ATTR}],[${PIVOT_ROW_ATTR}],${PIVOT_LAYER_SELECTOR},${PAGER_SELECTOR},[data-msrc-helper-lookup],[data-msrc-helper-recovery]`;
 
 function mutationCameFromHelper(records: MutationRecord[]): boolean {
   for (const record of records) {
@@ -1289,6 +1299,8 @@ function mountListTools(): void {
           teardownPivotView();
         }
       }
+      reportLookup.sync();
+      syncReportRecovery();
       syncNativeReportColumns();
       syncExternalIds();
       sizeNativeColumns();
@@ -1304,11 +1316,14 @@ function mountListTools(): void {
     activePivot = null;
     teardownPivotView();
     paintChips();
+    syncReportRecovery();
   }, true);
   // The SPA re-renders freely; every portal structural change re-syncs. Our
   // own appended headers/cells/rows must not schedule the sync that then
   // tears those same nodes down again.
   new MutationObserver((records) => {
+    // A recovered page can supply the exact match without a portal render.
+    reportLookup.syncVisibility();
     if (mutationCameFromHelper(records)) schedule();
   }).observe(document.body, {
     childList: true,
@@ -1374,6 +1389,14 @@ function mountListTools(): void {
 /* ---------------- bootstrap ---------------- */
 
 function start(): void {
+  if (/^\/report\/vulnerability(?:\/|$)/i.test(location.pathname)) {
+    try {
+      preferServerOrder(window.localStorage);
+    } catch {
+      // Blocked storage or an unreadable preference: keep the portal's own order.
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return false;
     if (msg?.type === "apiGet") {

@@ -48,6 +48,15 @@ export function renderPager(
   if (nav.dataset.msrcHelperPager === key) return;
   nav.dataset.msrcHelperPager = key;
   nav.setAttribute("aria-label", `${view} pages`);
+  fillPageButtons(nav, page, pages, select);
+}
+
+export function fillPageButtons(
+  nav: HTMLElement,
+  page: number,
+  pages: number,
+  select: (page: number) => void
+): void {
   nav.replaceChildren();
 
   const button = (target: number, label: string) => {
