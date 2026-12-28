@@ -33,16 +33,35 @@ test("only meaningful unseen MSRC replies enter the session index; never store t
     reply(2, { body: "We've confirmed the issue.", topicList: ["AutoNotification"] }),
     reply(1, { body: null }),
   ));
-  assert.deepEqual(snapshot, {
+  const { classifierVersion, ...index } = snapshot;
+  assert.deepEqual(index, {
     watermark: Date.parse(stamp(7)),
     repliedAt: { "case-7": Date.parse(stamp(7)) },
     messages: [3, 2, 1].map(n => ({ id: `message-${n}`, vuln: `case-${n}`, createdOn: stamp(n) })),
   });
   assert.ok(isUnreadSnapshot(snapshot));
-  assert.equal(isUnreadSnapshot({ watermark: snapshot.watermark, messages: snapshot.messages }), false);
+  assert.equal(isUnreadSnapshot({ ...snapshot, classifierVersion: classifierVersion + 1 }), false);
   assert.equal(isUnreadSnapshot({ ...snapshot, repliedAt: { "case-7": "unknown" } }), false);
   assert.equal(isUnreadSnapshot({ ...snapshot, watermark: NaN }), false);
   assert.equal(isUnreadSnapshot({ ...snapshot, messages: [{ id: "incomplete" }] }), false);
+});
+
+test("discard an old auto-open below the watermark even when the cache already tracks replies", async () => {
+  const old = {
+    watermark: Date.parse(stamp(9)),
+    repliedAt: { "case-1": Date.parse(stamp(1)) },
+    messages: [{ id: "message-2", vuln: "case-1", createdOn: stamp(2) }],
+  };
+  assert.equal(isUnreadSnapshot(old), false);
+  const rebuilt = await scan(isUnreadSnapshot(old) ? old : null, 1, async skip => ({
+    value: [
+      reply(9, { read: true }),
+      reply(2, { reportNumber: "case-1", body: "I've opened a case for this issue: MSRC Case" }),
+      reply(1, { senderName: "Researcher" }),
+    ].slice(skip, skip + 1),
+  }));
+  assert.ok(isUnreadSnapshot(rebuilt));
+  assert.deepEqual(unreadCases(rebuilt), []);
 });
 
 test("a label-only auto-open never counts as a new response, even after an answer", async () => {
@@ -154,7 +173,7 @@ test("include watermark ties across pages; stop before stale history", async () 
     [reply(5), reply(4)],
     [reply(3, { modifiedOn: stamp(4) }), reply(2)],
   ];
-  const old = { watermark: Date.parse(stamp(4)), messages: [], repliedAt: {} };
+  const old = await refreshUnread(null, 2, page(reply(4, { read: true })));
   const read = async skip => { calls.push(skip); return { value: pages[skip / 2] }; };
   const first = await refreshUnread(old, 2, read);
   assert.deepEqual([calls, first.watermark, first.cursor.scanned], [[0], old.watermark, 2]);

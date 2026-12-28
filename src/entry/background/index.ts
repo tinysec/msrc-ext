@@ -25,13 +25,14 @@ import {
   PortalSignal,
 } from "../../lib/session";
 import { UnreadSnapshot, isUnreadSnapshot, refreshUnread, unreadCases } from "../../lib/unread";
+import { AwaitingCase, PortalMessage, WaitingScan } from "../../lib/waiting";
 import { isRecord } from "../../lib/validate";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
 const MSRC_URLS = [MSRC_ORIGIN + "/*"];
 const MESSAGE_API = "https://api.msrc.microsoft.com/message";
 const NOTIFICATION_API = "https://api.msrc.microsoft.com/portal/v2.0/notification";
-const CHUNK = 40; // ids per `in (...)` query, keeps URLs short
+const MESSAGE_WINDOW = 500; // shared recent history for Waiting, popup and board
 const PAGE = 100; // the API rejects $top above 100
 const POLL_ALARM = "msrc-notify-poll";
 const POLL_RECOVERY_ALARM = "msrc-notify-recovery";
@@ -55,13 +56,6 @@ const BOARD_FIELDS =
   "reportNumber externalId title status severity securityImpact bounty createdOn lastActivityOn";
 const MESSAGE_FIELDS = "reportNumber title status externalId";
 
-interface PortalMessage {
-  reportNumber: string;
-  senderName: string;
-  createdOn: string;
-  body?: string;
-}
-
 interface PortalReport {
   reportNumber: string;
   externalId?: string;
@@ -75,11 +69,6 @@ interface PortalReport {
   lastActivityOn?: string;
 }
 
-interface AwaitingCase {
-  vuln: string;
-  waitedSince: string;
-}
-
 interface AwaitingCache {
   account: string | null;
   cases: AwaitingCase[];
@@ -90,6 +79,7 @@ interface AwaitingCache {
 
 interface AwaitingResponse {
   cases: AwaitingCase[];
+  progress?: { scanned: number };
   cves?: Record<string, string>;
   state: ConsumerState;
   error?: string;
@@ -564,34 +554,33 @@ async function sendPortalRead(
   throw new PortalReadError("no portal tab answered", true);
 }
 
-async function pagedMessages(filter: string): Promise<PortalMessage[]> {
+async function messagePage(skip: number): Promise<PortalMessage[]> {
+  const url =
+    `${MESSAGE_API}?$orderBy=createdOn%20desc` +
+    `&$filter=conversationId%20eq%20null&$top=${PAGE}&$skip=${skip}`;
+  const body = await portalReads.read(url);
+  if (!isRecord(body) || !Array.isArray(body.value) || body.value.length > PAGE) {
+    throw new Error("message response malformed");
+  }
+  for (const item of body.value) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      typeof item.reportNumber !== "string" ||
+      typeof item.senderName !== "string" ||
+      typeof item.createdOn !== "string" ||
+      (item.body != null && typeof item.body !== "string")
+    ) {
+      throw new Error("message item malformed");
+    }
+  }
+  return body.value;
+}
+
+async function pagedMessages(): Promise<PortalMessage[]> {
   const all: PortalMessage[] = [];
-  for (let skip = 0; skip < 500; skip += PAGE) {
-    const url =
-      `${MESSAGE_API}?$orderBy=createdOn%20desc` +
-      `&$filter=${encodeURIComponent(filter)}&$top=${PAGE}&$skip=${skip}`;
-    const body = await portalReads.read(url);
-    if (!isRecord(body) || !Array.isArray(body.value)) {
-      throw new Error("message response malformed");
-    }
-    const page: PortalMessage[] = [];
-    for (const item of body.value) {
-      if (
-        !isRecord(item) ||
-        typeof item.reportNumber !== "string" ||
-        typeof item.senderName !== "string" ||
-        typeof item.createdOn !== "string" ||
-        (item.body !== undefined && item.body !== null && typeof item.body !== "string")
-      ) {
-        throw new Error("message item malformed");
-      }
-      page.push({
-        reportNumber: item.reportNumber,
-        senderName: item.senderName,
-        createdOn: item.createdOn,
-        body: typeof item.body === "string" ? item.body : undefined,
-      });
-    }
+  for (let skip = 0; skip < MESSAGE_WINDOW; skip += PAGE) {
+    const page = await messagePage(skip);
     all.push(...page);
     if (page.length < PAGE) break;
   }
@@ -647,19 +636,19 @@ async function fetchReports(ids: string[], fields = REPORT_FIELDS): Promise<Port
 const awaiting = {
   cases: [] as AwaitingCase[],
   cves: {} as Record<string, string>,
-  cvesComputed: false,
   fetchedAt: 0,
   newestKey: "",
   account: null as string | null,
+  scan: null as WaitingScan | null,
   inflight: null as Promise<AwaitingResponse> | null,
   loaded: false,
 };
 
 function resetAwaitingMemory(): void {
+  awaiting.scan = null;
   awaiting.inflight = null;
   awaiting.cases = [];
   awaiting.cves = {};
-  awaiting.cvesComputed = false;
   awaiting.fetchedAt = 0;
   awaiting.newestKey = "";
   awaiting.account = null;
@@ -701,7 +690,6 @@ async function loadAwaitingFromStorage(): Promise<void> {
     if (generation !== cacheGeneration) return; // cleared while reading
     awaiting.cases = cases;
     awaiting.cves = cves;
-    awaiting.cvesComputed = true;
     awaiting.fetchedAt = fetchedAt;
     awaiting.newestKey = typeof stored.newestKey === "string" ? stored.newestKey : "";
     awaiting.account = account;
@@ -712,7 +700,7 @@ async function loadAwaitingFromStorage(): Promise<void> {
 
 function saveAwaitingToStorage(): void {
   const account = authSession.account;
-  if (account === null || awaiting.fetchedAt <= 0 || !awaiting.cvesComputed) return;
+  if (account === null || awaiting.fetchedAt <= 0 || account !== awaiting.account) return;
   const generation = cacheGeneration;
   const payload: AwaitingCache = {
     account,
@@ -747,69 +735,12 @@ async function newestMessageKey(): Promise<string> {
   return `${first.id}|${first.createdOn}`;
 }
 
-async function computeAwaiting(): Promise<{
-  cases: AwaitingCase[];
-  cves: Record<string, string>;
-}> {
-  // Step 1: newest messages first, across all reports that have a thread.
-  // The same pages feed per-report ordering and CVE extraction (MSRC delivers
-  // assigned CVE numbers inside ordinary thread messages).
-  const mine = await pagedMessages("conversationId eq null");
-  const lastMine = new Map<string, string>();
-  for (const message of mine) {
-    if (!lastMine.has(message.reportNumber)) {
-      lastMine.set(message.reportNumber, message.createdOn);
-    }
-  }
-  if (lastMine.size === 0) return { cases: [], cves: {} };
-
-  const perReport = new Map<string, string[]>();
-  const reportCount = new Map<string, number>();
-  for (const message of mine) {
-    const found = (message.body || "").match(/CVE-\d{4}-\d{4,7}/gi) || [];
-    if (found.length === 0) continue;
-    const seen = perReport.get(message.reportNumber) || [];
-    for (const raw of found) {
-      const cve = raw.toUpperCase();
-      if (seen.includes(cve)) continue;
-      seen.push(cve);
-      reportCount.set(cve, (reportCount.get(cve) || 0) + 1);
-    }
-    perReport.set(message.reportNumber, seen);
-  }
-  const cves: Record<string, string> = {};
-  for (const [reportNumber, list] of perReport) {
-    const real = list.filter((cve) => (reportCount.get(cve) || 0) <= 3);
-    if (real.length > 0) cves[reportNumber] = real.join(", ");
-  }
-
-  // Step 2: the sender of each report's newest message decides direction.
-  const reportNumbers = Array.from(lastMine.keys());
-  const messages = await inChunks(reportNumbers, (chunk) =>
-    pagedMessages(`conversationId eq null and reportNumber in ('${chunk.join("','")}')`)
-  );
-  const latest = new Map<string, PortalMessage>();
-  for (const message of messages) {
-    if (!latest.has(message.reportNumber)) latest.set(message.reportNumber, message);
-  }
-  const waiting = Array.from(latest.entries())
-    .filter(([, message]) => message.senderName !== "MSRC")
-    .map(([reportNumber]) => reportNumber);
-
-  // The Waiting view requests title/status along with its visible Ext IDs.
-  // The chip and message-derived CVEs need no GraphQL round trip.
+function waitingProgress(scan: WaitingScan): AwaitingResponse {
   return {
-    cases: waiting.map((vuln) => ({ vuln, waitedSince: lastMine.get(vuln) || "" })),
-    cves,
+    cases: scan.cases,
+    progress: { scanned: scan.scanned },
+    state: "ready",
   };
-}
-
-async function inChunks<T>(ids: string[], fn: (chunk: string[]) => Promise<T[]>): Promise<T[]> {
-  const out: T[] = [];
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    out.push(...(await fn(ids.slice(i, i + CHUNK))));
-  }
-  return out;
 }
 
 function awaitingFallback(error: unknown): AwaitingResponse {
@@ -824,8 +755,10 @@ function awaitingFallback(error: unknown): AwaitingResponse {
 }
 
 async function cachedAwaitingResponse(): Promise<AwaitingResponse> {
-  await ensureAuthLoaded();
   await loadAwaitingFromStorage();
+  if (awaiting.scan && authSession.mayServeCache(awaiting.scan.account)) {
+    return waitingProgress(awaiting.scan);
+  }
   const cacheUsable = awaiting.fetchedAt > 0 && authSession.mayServeCache(awaiting.account);
   const state = authSession.consumerState();
   if (!cacheUsable) {
@@ -840,71 +773,71 @@ async function cachedAwaitingResponse(): Promise<AwaitingResponse> {
   };
 }
 
-function getAwaiting(requestingTabId?: number): Promise<AwaitingResponse> {
+async function getAwaiting(displayed: number): Promise<AwaitingResponse> {
+  await loadAwaitingFromStorage();
+  if (authSession.phase !== "ready") return { cases: [], state: authSession.consumerState() };
+  const account = authSession.account;
+  if (!account) return { cases: [], state: "auth_required" };
+
+  // A new tab should paint the available cases before joining a slow page.
+  // Only the worker determines the offset, never a value from the page.
+  const scan = awaiting.scan?.account === account ? awaiting.scan : null;
+  const haveCache = awaiting.fetchedAt > 0 && awaiting.account === account;
+  if (scan && scan.scanned !== displayed) return waitingProgress(scan);
   if (awaiting.inflight) return awaiting.inflight;
+
+  const generation = cacheGeneration;
+  const current = () => generation === cacheGeneration && authSession.mayServeCache(account);
   const job = (async (): Promise<AwaitingResponse> => {
-    await ensureAuthLoaded();
-    await loadAwaitingFromStorage();
-    proxyTabId = requestingTabId;
-    const startAccount = authSession.account;
-    let key = "";
     try {
-      key = await newestMessageKey();
-    } catch (e) {
-      return awaitingFallback(e);
-    }
+      // A fingerprint is useful only if there is a complete result to reuse.
+      // On cold start page one itself supplies the fingerprint.
+      if (!scan && haveCache) {
+        const key = await newestMessageKey();
+        if (!current()) return { cases: [], state: "pending" };
+        if (awaiting.newestKey === key) {
+          awaiting.fetchedAt = Date.now();
+          saveAwaitingToStorage();
+          return cachedAwaitingResponse();
+        }
+      }
 
-    // The fingerprint probe is the first auth observation in this job. Take
-    // the account and generation after it, so the first successful login is
-    // not mistaken for a mid-computation account switch.
-    const observedAccount = authSession.account;
-    const generation = cacheGeneration;
-    if (startAccount !== null && observedAccount !== startAccount) {
-      return { cases: [], state: authSession.consumerState(), cachedAt: 0 };
-    }
+      const page = await messagePage(scan?.scanned ?? 0);
+      if (!current()) return { cases: [], state: "pending" };
+      const next = scan ?? new WaitingScan(account);
+      next.append(page);
+      if (page.length === PAGE && next.scanned < MESSAGE_WINDOW) {
+        awaiting.scan = next;
+        return waitingProgress(next);
+      }
 
-    if (
-      awaiting.fetchedAt > 0 &&
-      awaiting.account === observedAccount &&
-      awaiting.newestKey === key
-    ) {
+      awaiting.scan = null;
+      awaiting.cases = next.cases;
+      awaiting.cves = next.cves();
       awaiting.fetchedAt = Date.now();
+      awaiting.newestKey = next.newestKey;
+      awaiting.account = account;
       saveAwaitingToStorage();
       return {
         cases: awaiting.cases,
         cves: awaiting.cves,
-        state: authSession.consumerState(),
+        state: "ready",
         cachedAt: awaiting.fetchedAt,
       };
-    }
-
-    try {
-      const result = await computeAwaiting();
-      if (generation !== cacheGeneration || authSession.account !== observedAccount) {
-        return { cases: [], state: authSession.consumerState(), cachedAt: 0 };
+    } catch (error) {
+      if (generation !== cacheGeneration) return { cases: [], state: "pending" };
+      if (scan && current() && !(error instanceof PortalAuthError)) {
+        return { ...waitingProgress(scan), ...failureState(error) };
       }
-      awaiting.cases = result.cases;
-      awaiting.cves = result.cves;
-      awaiting.cvesComputed = true;
-      awaiting.fetchedAt = Date.now();
-      awaiting.newestKey = key;
-      awaiting.account = observedAccount;
-      if (awaiting.account !== null) saveAwaitingToStorage();
-      return {
-        cases: result.cases,
-        cves: result.cves,
-        state: authSession.consumerState(),
-        cachedAt: awaiting.fetchedAt,
-      };
-    } catch (e) {
-      return awaitingFallback(e);
+      return awaitingFallback(error);
     }
   })();
   awaiting.inflight = job;
-  job.catch(() => undefined).finally(() => {
+  try {
+    return await job;
+  } finally {
     if (awaiting.inflight === job) awaiting.inflight = null;
-  });
-  return job;
+  }
 }
 
 /* ---------------- generic data caches ---------------- */
@@ -1027,7 +960,7 @@ async function loadNewMessages(): Promise<NewMessagesResponse> {
   await ensureAuthLoaded();
   const startAccount = authSession.account;
   try {
-    const messages = await pagedMessages("conversationId eq null");
+    const messages = await pagedMessages();
     const observedAccount = authSession.account;
     const generation = cacheGeneration;
     if (startAccount !== null && observedAccount !== startAccount) {
@@ -1105,7 +1038,7 @@ async function loadBoard(): Promise<BoardResponse> {
   await ensureAuthLoaded();
   const startAccount = authSession.account;
   try {
-    const messages = await pagedMessages("conversationId eq null");
+    const messages = await pagedMessages();
     const observedAccount = authSession.account;
     const generation = cacheGeneration;
     if (startAccount !== null && observedAccount !== startAccount) {
@@ -1285,6 +1218,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
       case "getUnread":
+      case "getAwaiting":
       case "getAwaitingCached": {
         if (!fromOwnExtension) {
           sendResponse({ error: "forbidden" });
@@ -1301,27 +1235,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             await applyAuthDecision(decision);
           }
         }
-        if (msg.type === "getUnread") {
-          proxyTabId = sender.tab?.id;
-          sendResponse(await getUnread(msg.displayed ?? 0));
-        } else {
+        if (msg.type === "getAwaitingCached") {
           sendResponse(await cachedAwaitingResponse());
-        }
-        break;
-      }
-      case "getAwaiting": {
-        if (!fromOwnExtension) {
-          sendResponse({ error: "forbidden" });
-          break;
-        }
-        try {
-          sendResponse(await getAwaiting(sender.tab?.id));
-        } catch (e) {
-          sendResponse({
-            cases: [],
-            ...failureState(e),
-            cachedAt: 0,
-          });
+        } else {
+          proxyTabId = sender.tab?.id;
+          const displayed = msg.displayed ?? 0;
+          sendResponse(await (msg.type === "getUnread" ? getUnread(displayed) : getAwaiting(displayed)));
         }
         break;
       }
