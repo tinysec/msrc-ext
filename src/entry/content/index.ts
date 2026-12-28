@@ -369,12 +369,13 @@ function chipTitle(name: Pivot): string {
   if (progress) {
     const { scanned, total } = progress;
     const checked = total ? `${scanned} of ${total}` : String(scanned);
-    const status = state === "error" ? `Sync paused: ${error}.` : "Checking unread replies.";
+    const status = state === "error" ? `Sync paused: ${error}.`
+      : name === "Waiting" ? "Checking who replied last." : "Checking unread replies.";
     return `${status} ${checked} messages checked. ${cases.length} case(s) found so far.`;
   }
   if (state === "ready") {
     return name === "Waiting"
-      ? "Cases where your message is the latest in the thread, oldest first."
+      ? "Cases where you replied last, oldest wait first. Based on the 500 most recent messages."
       : "Unread MSRC replies since your last reply on each case, newest first. Excludes routine case openings and receipts.";
   }
   if (state === "auth_required") return `Sign in to the MSRC portal to load ${name} cases.`;
@@ -875,7 +876,7 @@ function paintChips(pivots = findPivotButtons()): void {
         pivotPage = 0;
         paintChips();
         applyPivotView();
-        if (activePivot === "Unread") void syncPivot("Unread", true);
+        if (activePivot) void syncPivot(activePivot, true);
       });
     }
     if (anchor.nextElementSibling !== chip) anchor.after(chip);
@@ -890,7 +891,7 @@ function paintChips(pivots = findPivotButtons()): void {
       const position = total ? `${Math.min(99, Math.floor(100 * scanned / total))}%` : `${scanned} scanned`;
       value = `${cases.length}+ · ${position}`;
     } else if (state === "ready") value = cases.length;
-    else value = name === "Unread" ? "loading" : "…";
+    else value = "loading";
     const label = `${name}(${value})`;
     if (chip.textContent !== label) chip.textContent = label;
     chip.className = activePivot === name && selectedClass ? selectedClass : template.className;
@@ -923,11 +924,10 @@ let listRefresh: (() => void) | null = null;
 function updatePivot(name: Pivot, response: PivotResponse): void {
   const view = views[name];
   view.state = normalizeConsumerState(response.state) ?? "error";
-  // A pending getUnread response means the worker lacks a live identity.
-  // It has not started a page request yet.
-  view.waitingForSession = name === "Unread" && view.state === "pending";
+  // A pending page response means the worker lacks a live identity.
+  view.waitingForSession = view.state === "pending";
   view.error = view.state === "error" ? response.error || "portal unavailable" : "";
-  if (view.state !== "error" || response.cachedAt) {
+  if (view.state !== "error" || response.cachedAt || response.progress) {
     // Unread arrives newest first. Waiting shows the longest wait first.
     const entries = response.cases ?? [];
     view.cases = entries.map(entry => "waitedSince" in entry
@@ -966,10 +966,12 @@ async function syncPivot(name: Pivot, force = false): Promise<void> {
   view.inflight = true;
   if (name === "Waiting") chipDebug.syncs++;
   try {
-    if (name === "Waiting" && !force) {
+    if (name === "Waiting" && !force && !view.progress) {
       const cached: PivotResponse = await chrome.runtime.sendMessage({ type: "getAwaitingCached" });
       if (epoch !== contentEpoch || !extensionAlive()) return;
-      if (cached) {
+      // A cache miss is not an authentication failure. The first actual
+      // page lookup below distinguishes a cold start from a pending login.
+      if (cached && cached.state !== "pending") {
         updatePivot(name, cached);
         if (cached.state === "auth_required") {
           view.blocked = true;

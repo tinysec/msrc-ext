@@ -7,7 +7,12 @@ interface UnreadMessage {
   createdOn: string;
 }
 
+// Snapshots omit message bodies. When routine-reply rules change, old IDs
+// below the watermark cannot be reclassified without a fresh scan.
+const CLASSIFIER_VERSION = 1;
+
 export interface UnreadSnapshot {
+  classifierVersion: typeof CLASSIFIER_VERSION;
   watermark: number;
   messages: UnreadMessage[];
   // Latest researcher reply per report, even when no unread messages remain.
@@ -23,10 +28,8 @@ export interface UnreadSnapshot {
 }
 
 export function isUnreadSnapshot(value: unknown): value is UnreadSnapshot {
-  if (!isRecord(value) || typeof value.watermark !== "number" ||
-      !Number.isFinite(value.watermark) || value.watermark < 0) return false;
-  // Older snapshots ignored researcher replies. Their watermark cannot be
-  // reused, or those replies would never be seen on an incremental scan.
+  if (!isRecord(value) || value.classifierVersion !== CLASSIFIER_VERSION ||
+      typeof value.watermark !== "number" || !Number.isFinite(value.watermark) || value.watermark < 0) return false;
   if (!isRecord(value.repliedAt) || !Object.values(value.repliedAt).every(Number.isFinite)) return false;
   const { cursor } = value;
   if (cursor !== undefined && !(
@@ -112,13 +115,16 @@ export async function refreshUnread(
     const answer = repliedAt[entry.vuln];
     if (answer === undefined || Date.parse(entry.createdOn) > answer) entries.push(entry);
   }
-  if (page.value.length < pageSize || crossed) return { watermark: newest, messages: entries, repliedAt };
+  if (page.value.length < pageSize || crossed) {
+    return { classifierVersion: CLASSIFIER_VERSION, watermark: newest, messages: entries, repliedAt };
+  }
   if (!advanced) throw new Error("unread page repeated");
 
   // The optional count is for display only. The inbox can change mid-scan.
   const count = cursor?.total ?? page["@odata.count"];
   const total = typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : undefined;
   return {
+    classifierVersion: CLASSIFIER_VERSION,
     watermark,
     messages: entries,
     repliedAt,
