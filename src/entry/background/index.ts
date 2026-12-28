@@ -23,6 +23,7 @@ import {
   PersistedAuth,
   PortalSignal,
 } from "../../lib/session";
+import { isUnreadSnapshot, refreshUnread, unreadCases } from "../../lib/unread";
 import { isRecord } from "../../lib/validate";
 
 const MSRC_ORIGIN = "https://msrc.microsoft.com";
@@ -39,6 +40,7 @@ const LOGOUT_ALARM = "msrc-auth-logout-check";
 const AUTH_STATE_KEY = "authState";
 const API_COOLDOWN_KEY = "apiCooldownUntil";
 const AWAITING_CACHE_KEY = "awaitingCache";
+const UNREAD_CACHE_KEY = "unreadCache";
 const NEW_MESSAGES_CACHE_KEY = "newMessagesCache";
 const BOARD_CACHE_KEY = "boardCache";
 const NOTIFICATION_CACHE_KEY = "notificationCache";
@@ -323,9 +325,11 @@ async function scheduleLogoutCheck(force = false): Promise<void> {
 async function clearAccountData(): Promise<void> {
   cacheGeneration++;
   resetAwaitingMemory();
+  unreadInflight = null;
   await enqueueStorage(async () => {
     await chrome.storage.session.remove([
       AWAITING_CACHE_KEY,
+      UNREAD_CACHE_KEY,
       NEW_MESSAGES_CACHE_KEY,
       BOARD_CACHE_KEY,
       NOTIFICATION_CACHE_KEY,
@@ -930,6 +934,59 @@ async function saveDataCache(key: string, value: unknown, account: string): Prom
   });
 }
 
+/* ---------------- unread thread replies ---------------- */
+
+interface UnreadResponse {
+  cases: ReturnType<typeof unreadCases>;
+  state: ConsumerState;
+  cachedAt?: number;
+}
+
+let unreadInflight: Promise<UnreadResponse> | null = null;
+
+async function loadUnread(): Promise<UnreadResponse> {
+  const account = authSession.account;
+  const generation = cacheGeneration;
+  const current = () => generation === cacheGeneration &&
+    authSession.account === account && authSession.phase === "ready";
+  const cached = account ? await readDataCache(UNREAD_CACHE_KEY) : null;
+  const previous = cached && authSession.mayServeCache(cached.account) && isUnreadSnapshot(cached.value)
+    ? cached.value : null;
+  try {
+    // The portal can return read:true for a "read eq false" query. Inspect
+    // the actual flag, including edits to older messages, not the latest
+    // message fingerprint used by Waiting or the notification badge.
+    const snapshot = await refreshUnread(previous, PAGE, (skip) => {
+      if (!current()) throw new PortalAuthError(null, "account changed");
+      return portalReads.read(
+        `${MESSAGE_API}?$orderBy=modifiedOn%20desc&$filter=conversationId%20eq%20null&$top=${PAGE}&$skip=${skip}`
+      );
+    });
+    if (!current()) throw new PortalAuthError(null, "account changed");
+    if (account) void saveDataCache(UNREAD_CACHE_KEY, snapshot, account);
+    return { cases: unreadCases(snapshot), state: "ready", cachedAt: Date.now() };
+  } catch (error) {
+    const usable = current() && !(error instanceof PortalAuthError) && previous;
+    return {
+      cases: usable ? unreadCases(usable) : [],
+      cachedAt: usable ? cached?.fetchedAt : 0,
+      ...failureState(error),
+    };
+  }
+}
+
+function getUnread(): Promise<UnreadResponse> {
+  if (authSession.phase !== "ready") {
+    return Promise.resolve({ cases: [], state: authSession.consumerState() });
+  }
+  if (unreadInflight) return unreadInflight;
+  const job = loadUnread().finally(() => {
+    if (unreadInflight === job) unreadInflight = null;
+  });
+  unreadInflight = job;
+  return job;
+}
+
 /* ---------------- new-message list ---------------- */
 
 async function newMessagesFallback(
@@ -1214,6 +1271,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         break;
       }
+      case "getUnread":
       case "getAwaitingCached": {
         if (!fromOwnExtension) {
           sendResponse({ error: "forbidden" });
@@ -1230,7 +1288,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             await applyAuthDecision(decision);
           }
         }
-        sendResponse(await cachedAwaitingResponse());
+        if (msg.type === "getUnread") {
+          proxyTabId = sender.tab?.id;
+          sendResponse(await getUnread());
+        } else {
+          sendResponse(await cachedAwaitingResponse());
+        }
         break;
       }
       case "getAwaiting": {
