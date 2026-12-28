@@ -108,9 +108,9 @@ var config = {
             manifest.version = extensionVersion(manifest.version);
             compilation.emitAsset("manifest.json",
               new webpack.sources.RawSource(JSON.stringify(manifest, null, 2) + "\n"));
-            for (const page of ["popup", "board"]) {
-              const html = fs.readFileSync(path.join(__dirname, "src/entry", page, `${page}.html`));
-              compilation.emitAsset(`${page}.html`, new webpack.sources.RawSource(html));
+            for (const file of ["popup.html", "board.html", "content.css"]) {
+              const asset = fs.readFileSync(path.join(__dirname, "src/entry", path.parse(file).name, file));
+              compilation.emitAsset(file, new webpack.sources.RawSource(asset));
             }
           });
         });

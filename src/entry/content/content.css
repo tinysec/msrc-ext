@@ -1,0 +1,6 @@
+/* Fluent mounts new rows while scrolling, before the grid sync runs.
+   Ext ID and CVE inherit the Open header's key but are separate columns. */
+[role="grid"] [data-item-key="openReportButton"]:not([data-msrc-helper-ext]),
+[role="grid"] [data-automation-key="openReportButton"]:not([data-msrc-helper-ext]) {
+  display: none !important;
+}
